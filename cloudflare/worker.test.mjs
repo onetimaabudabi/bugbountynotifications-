@@ -94,9 +94,10 @@ test("manual refresh queues once, consumes request and respects cooldown",async(
   assert.match(await requestRefresh(kv,now+1000),/уже поставлен/);
   assert.deepEqual(await claimRefresh(kv,true,now+2000),{run:true,manual:true});
   assert.deepEqual(await claimRefresh(kv,true,now+3000),{run:false,manual:false});
-  assert.match(await requestRefresh(kv,now+5000),/Недавно уже была проверка/);
+  assert.match(await requestRefresh(kv,now+5000),/Запрос принят/);
   assert.deepEqual(await claimRefresh(kv,false,now+5000),{run:false,manual:false});
-  assert.match(await requestRefresh(kv,now+REFRESH_GAP+3000),/Запрос принят/);
+  assert.match(await requestRefresh(kv,now+REFRESH_GAP+3000),/уже поставлен/);
+  assert.deepEqual(await claimRefresh(kv,true,now+REFRESH_GAP+3000),{run:true,manual:true});
 });
 test("menu refresh command queues owner-requested public review",async()=>{
   const kv=fakeKV();
@@ -385,17 +386,19 @@ test("search normalizes Bug Bounty spelling in saved editorial headlines",async(
   assert.match((await command(kv,"/searchru bug bounty")).text,/Результаты поиска: 1/);
 });
 
-test("refresh immediately returns current archive on repeated clicks without another source request",async()=>{
+test("refresh does not display old data and retains one job until allowed",async()=>{
   const kv=fakeKV(),now=Date.now();
   await recordHistory(kv,{name:"HackerOne News"},[item("a","Editorial news")]);
   assert.match(await requestRefresh(kv,now),/Запрос принят/);
   const queued=await requestRefresh(kv,now+1000);
-  assert.match(queued,/Сейчас в сохранённом архиве: 1/);
-  assert.match(queued,/На проверке: 1/);
+  assert.match(queued,/уже поставлен/);
+  assert.doesNotMatch(queued,/Сейчас в сохранённом архиве/);
   assert.deepEqual(await claimRefresh(kv,true,now+2000),{run:true,manual:true});
   const current=await requestRefresh(kv,now+3000);
-  assert.match(current,/Сейчас в сохранённом архиве: 1/);
-  assert.match(current,/без повторного запроса к сайтам/);
-  assert.doesNotMatch(current,/Повтори через/);
+  assert.match(current,/сохранён до следующей разрешённой проверки/);
+  assert.doesNotMatch(current,/Сейчас в сохранённом архиве/);
   assert.deepEqual(await claimRefresh(kv,true,now+4000),{run:false,manual:false});
+  assert.match(await requestRefresh(kv,now+5000),/уже поставлен/);
+  assert.deepEqual(await claimRefresh(kv,true,now+2000+REFRESH_GAP),{run:true,manual:true});
+  assert.deepEqual(await claimRefresh(kv,true,now+2001+REFRESH_GAP),{run:false,manual:false});
 });
