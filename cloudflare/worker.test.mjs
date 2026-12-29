@@ -33,3 +33,41 @@ test("failed delivery is retried",async()=>{
   await assert.rejects(processSource(source,kv,read,async()=>{throw new Error("unavailable")}));
   assert.equal(await processSource(source,kv,read,async()=>{}),1);
 });
+
+import {preferences,command,recordHistory,acceptsMessage} from "./worker.mjs";
+import worker from "./worker.mjs";
+test("owner can toggle notifications and return to menu",async()=>{
+  const kv=fakeKV();
+  assert.equal((await preferences(kv)).HackerOne,true);
+  assert.match((await command(kv,"🔕 HackerOne")).text,/⏸ HackerOne/);
+  assert.equal((await preferences(kv)).HackerOne,false);
+  await command(kv,"🔕 HackerOne");
+  assert.equal((await preferences(kv)).HackerOne,false);
+  assert.match((await command(kv,"🔔 HackerOne")).text,/✅ HackerOne/);
+  assert.match((await command(kv,"/start")).text,/меню/);
+});
+test("history contains only matching public articles and no duplicates",async()=>{
+  const kv=fakeKV();
+  const feed={name:"HackerOne News",keywords:["launch"],required_topics:["bug bounty"]};
+  const entries=[item("new","Bug bounty launch"),item("noise","Other news")];
+  await recordHistory(kv,feed,entries,"2026-12-29T05:00:00Z");
+  await recordHistory(kv,feed,entries,"2026-12-29T06:00:00Z");
+  const history=await command(kv,"/history");
+  assert.equal((history.text.match(/Bug bounty launch/g)||[]).length,1);
+  assert.doesNotMatch(history.text,/Other news/);
+});
+test("muted sources do not send notifications",async()=>{
+  const kv=fakeKV(), sent=[];
+  await processSource(source,kv,async()=>[item("old","Old news")],async x=>sent.push(x),false);
+  assert.equal(await processSource(source,kv,async()=>[item("new","Bug bounty launch"),item("old","Old news")],async x=>sent.push(x),false),0);
+  assert.equal(sent.length,0);
+});
+test("matches only the configured private chat and user",()=>{
+  assert.equal(acceptsMessage({message:{chat:{id:123,type:"private"},from:{id:123},text:"/start"}},"123"),true);
+  assert.equal(acceptsMessage({message:{chat:{id:123,type:"group"},from:{id:123},text:"/start"}},"123"),false);
+  assert.equal(acceptsMessage({message:{chat:{id:124,type:"private"},from:{id:124},text:"/start"}},"123"),false);
+});
+test("unauthenticated webhook is rejected",async()=>{
+  const env={TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32),TELEGRAM_CHAT_ID:"123",NEWS_STATE:fakeKV()};
+  assert.equal((await worker.fetch(new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",body:"{}"}),env)).status,404);
+});
