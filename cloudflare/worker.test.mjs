@@ -139,3 +139,65 @@ test("history menu includes Russian sources and date filters",async()=>{
   assert.match((await command(kv,"/historyru")).text,/русскоязычные/);
   assert.equal((await preferences(kv))["BI.ZONE"],true);
 });
+
+test("favorites persist independently of archive, deduplicate and remove",async()=>{
+  const kv=fakeKV(), source={name:"HackerOne News"};
+  await recordHistory(kv,source,[item("editorial","Editorial conference update")]);
+  const history=await command(kv,"/history");
+  const save=history.text.match(/\/save_[a-f0-9]{16}/)[0];
+  assert.match((await command(kv,save)).text,/Добавлено/);
+  assert.match((await command(kv,save)).text,/Уже в избранном/);
+  await kv.delete("archive:HackerOne News");
+  const saved=await command(kv,"⭐ Избранное");
+  assert.match(saved.text,/Избранное: 1/);
+  assert.match(saved.text,/Editorial conference update/);
+  await command(kv,saved.text.match(/\/remove_[a-f0-9]{16}/)[0]);
+  assert.match((await command(kv,"/favorites")).text,/Избранное: 0/);
+});
+test("search reads only the stored archive, matches case and words",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"BI.ZONE editorial"},[item("a","Итоги конференции"),item("b","Другая статья")]);
+  assert.match((await command(kv,"🔎 Поиск")).text,/локальном архиве/);
+  const results=await command(kv,"/search ИТОГИ конференции");
+  assert.match(results.text,/Итоги конференции/);
+  assert.doesNotMatch(results.text,/Другая статья/);
+  assert.match((await command(kv,"несуществующее слово")).text,/Ничего не найдено/);
+});
+test("translation is on demand, title only, cached and fails gracefully",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Editorial update")]);
+  const history=await command(kv,"/history");
+  const cmd=history.text.match(/\/translate_[a-f0-9]{16}/)[0];
+  assert.match((await command(kv,cmd)).text,/пока недоступен/);
+  let calls=0;
+  const ai={run:async(model,params)=>{
+    calls++;
+    assert.equal(model,"@cf/meta/m2m100-1.2b");
+    assert.deepEqual(params,{text:"Editorial update",source_lang:"en",target_lang:"ru"});
+    return {translated_text:"Редакционное обновление"};
+  }};
+  assert.match((await command(kv,cmd,ai)).text,/Редакционное обновление/);
+  assert.match((await command(kv,cmd,ai)).text,/Редакционное обновление/);
+  assert.equal(calls,1);
+  assert.match((await command(kv,"/translate_0000000000000000",ai)).text,/не доступна/);
+});
+
+test("search pagination and messages remain within Telegram limit",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"Positive Technologies editorial"},Array.from({length:8},(_,i)=>({id:String(i),title:"Conference "+i+" x".repeat(100),link:"https://example.org/"+"a".repeat(300)})));
+  const first=await command(kv,"/search conference");
+  assert.match(first.text,/страница 1\/2/);
+  assert.ok(first.text.length<=4096);
+  assert.match((await command(kv,"/search conference | 2")).text,/страница 2\/2/);
+});
+test("translation daily limit does not invoke AI and Russian titles do not request translation",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Editorial update")]);
+  await recordHistory(kv,{name:"BI.ZONE editorial"},[item("b","Новости конференции")]);
+  assert.doesNotMatch((await command(kv,"/historyru")).text,/\/translate_/);
+  const cmd=(await command(kv,"/history")).text.match(/\/translate_[a-f0-9]{16}/)[0];
+  await kv.put("menu:translation-count:"+new Date().toISOString().slice(0,10),"30");
+  let calls=0;
+  assert.match((await command(kv,cmd,{run:async()=>{calls++;}})).text,/Дневной лимит/);
+  assert.equal(calls,0);
+});
