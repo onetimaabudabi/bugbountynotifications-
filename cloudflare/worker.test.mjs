@@ -384,3 +384,18 @@ test("search normalizes Bug Bounty spelling in saved editorial headlines",async(
   }
   assert.match((await command(kv,"/searchru bug bounty")).text,/Результаты поиска: 1/);
 });
+
+test("refresh immediately returns current archive on repeated clicks without another source request",async()=>{
+  const kv=fakeKV(),now=Date.now();
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Editorial news")]);
+  assert.match(await requestRefresh(kv,now),/Запрос принят/);
+  const queued=await requestRefresh(kv,now+1000);
+  assert.match(queued,/Сейчас в сохранённом архиве: 1/);
+  assert.match(queued,/На проверке: 1/);
+  assert.deepEqual(await claimRefresh(kv,true,now+2000),{run:true,manual:true});
+  const current=await requestRefresh(kv,now+3000);
+  assert.match(current,/Сейчас в сохранённом архиве: 1/);
+  assert.match(current,/без повторного запроса к сайтам/);
+  assert.doesNotMatch(current,/Повтори через/);
+  assert.deepEqual(await claimRefresh(kv,true,now+4000),{run:false,manual:false});
+});
