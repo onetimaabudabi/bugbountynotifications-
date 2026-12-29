@@ -7,5 +7,5 @@
   "keep_vars": true,
   "observability": {"enabled": true},
   "kv_namespaces": [{"binding": "NEWS_STATE"}],
-  "triggers": {"crons": ["17 * * * *"]}
+  "triggers": {"crons": ["17 * * * *", "*/5 * * * *"]}
 }
