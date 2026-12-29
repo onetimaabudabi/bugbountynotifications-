@@ -34,6 +34,40 @@ function element(xml, name) {
   return textOnly(xml.match(pattern)?.[1] || "");
 }
 
+// A discovery timestamp is never treated as a publication timestamp.
+export function publicationDate(value) {
+  if (typeof value !== "string") return null;
+  const raw=value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}(?:T.+)?$/.test(raw) &&
+      !/\b\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\b/.test(raw)) return null;
+  const stamp=Date.parse(raw);
+  if (!Number.isFinite(stamp)) return null;
+  const iso=new Date(stamp).toISOString();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && iso.slice(0,10)!==raw) return null;
+  return iso;
+}
+
+function publicationLabel(value) {
+  const valid=publicationDate(value);
+  return valid ? valid.slice(0,10).split("-").reverse().join(".") : "не указана";
+}
+
+export function filterHistory(items,days,now=Date.now()) {
+  const cutoff=now-days*86400000;
+  return items.filter(item=>{
+    const published=publicationDate(item.published);
+    if (!days) return true;
+    if (!published) return false;
+    const time=Date.parse(published);
+    return time>=cutoff && time<=now;
+  }).sort((a,b)=>{
+    const aDate=publicationDate(a.published),bDate=publicationDate(b.published);
+    if (aDate && bDate) return bDate.localeCompare(aDate);
+    if (aDate || bDate) return bDate ? 1 : -1;
+    return String(b.observed||"").localeCompare(String(a.observed||""));
+  });
+}
+
 export function parseRSS(xml) {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml) || !/<(?:rss|(?:\w+:)?feed|(?:\w+:)?RDF)\b/i.test(xml)) throw new Error("Unsupported RSS/Atom");
   const entries = new Map();
@@ -47,33 +81,56 @@ export function parseRSS(xml) {
         if (href && (!rel || rel === "alternate")) { link = publicLink(textOnly(href)); if(link) break; }
       }
     }
-    if (title && link) entries.set(articleKey(link), {id: articleKey(link), title, link:link.href});
+    const published=publicationDate(element(content,"pubDate") || element(content,"published"));
+    if (title && link) entries.set(articleKey(link), {id: articleKey(link), title, link:link.href,published});
   }
   if (!entries.size) throw new Error("No readable feed entries");
   return [...entries.values()];
 }
 
 export async function parsePublicNews(html, source) {
-  const entries = new Map();
-  const base = new URL(source.news_page);
-  let current = null;
+  const entries = new Map(), base = new URL(source.news_page);
+  let current = null, article = null;
   const handler = {
     element(el) {
       const link = publicLink(el.getAttribute("href") || "", base);
       if (!link || link.origin !== base.origin || !(source.article_prefixes || []).some(p => link.pathname.startsWith(p) && link.pathname.slice(p.length).replaceAll("/",""))) return;
-      const item = {id:articleKey(link), title:el.getAttribute("aria-label") || el.getAttribute("title") || "", link:articleKey(link)};
+      const item = {id:articleKey(link), title:el.getAttribute("aria-label") || el.getAttribute("title") || "", link:articleKey(link),
+        published:publicationDate(el.getAttribute("data-published")),article};
       current = item;
       el.onEndTag(() => {
         if (current === item) current = null;
-        item.title = item.title.replace(/\s+/g, " ").replace(/\s*(read more|continue reading|read the post|learn more)\s*[→>–-]*$/i,"").trim();
-        if (item.title.length >= 12 && (!entries.has(item.id) || entries.get(item.id).title.length < item.title.length)) entries.set(item.id,item);
+        item.title = item.title.replace(/\s+/g," ").replace(/^read more about\s+/i,"")
+          .replace(/\s*(read more|continue reading|read the post|learn more)\s*[→>–-]*$/i,"").trim();
+        if (item.title.length < 12) return;
+        const old=entries.get(item.id);
+        if (!old || old.title.length < item.title.length) {
+          if (!item.published && old?.published) item.published=old.published;
+          entries.set(item.id,item);
+        }
       });
     },
     text(chunk) { if (current) current.title += chunk.text; }
   };
-  await new HTMLRewriter().on("a",handler).transform(new Response(html)).arrayBuffer();
+  const articleHandler={element(el) {
+    const context={published:publicationDate(el.getAttribute("data-published"))};
+    article=context;
+    el.onEndTag(()=>{if(article===context) article=null;});
+  }};
+  const timeHandler={element(el) {
+    const prop=el.getAttribute("itemprop") || "";
+    const explicit=prop.split(/\s+/).includes("datePublished");
+    if (!explicit && (!source.publication_time_tag || !article || prop.includes("dateModified"))) return;
+    const published=publicationDate(el.getAttribute("datetime") || el.getAttribute("content"));
+    if (published) {
+      if (current) current.published=published;
+      if (article) article.published=published;
+    }
+  }};
+  await new HTMLRewriter().on("article",articleHandler).on("a",handler).on("time",timeHandler).on("meta[itemprop=datePublished]",timeHandler)
+    .transform(new Response(html)).arrayBuffer();
   if (!entries.size) throw new Error("No readable editorial links");
-  return [...entries.values()];
+  return [...entries.values()].map(({article,...item})=>({...item,published:item.published||article?.published||null}));
 }
 
 export function matches(title, source) {
@@ -139,14 +196,18 @@ const PLATFORM = {
   "Intigriti Blog": "Intigriti",
   "HackerOne News": "HackerOne",
   "Bugcrowd News": "Bugcrowd",
-  "YesWeHack News": "YesWeHack"
+  "YesWeHack News": "YesWeHack",
+  "BI.ZONE editorial": "BI.ZONE",
+  "Positive Technologies editorial": "Positive Technologies"
 };
 const LABELS = Object.values(PLATFORM);
 const MAIN_MENU = [["🔄 Обновить"],["📚 История","⚙️ Настройки"],["📊 Статус","ℹ️ Помощь"]];
 function settingsMenu(prefs) {
   const button=label=>(prefs[label] ? "🔕 " : "🔔 ")+label;
-  return [[button("Intigriti"),button("HackerOne")],[button("Bugcrowd"),button("YesWeHack")],["🔙 Меню"]];
+  const rows=[]; for (let i=0;i<LABELS.length;i+=2) rows.push(LABELS.slice(i,i+2).map(button));
+  return [...rows,["🔙 Меню"]];
 }
+const HISTORY_MENU = [["📅 5 дней","📅 10 дней"],["🇷🇺 Русские новости","📚 Вся история"],["🔙 Меню"]];
 const PREFS_KEY = "menu:prefs:v1";
 const REFRESH_REQUEST = "menu:refresh-request:v1";
 const LAST_CHECK_START = "news:last-check-start:v1";
@@ -190,8 +251,13 @@ export async function recordHistory(kv,source,entries,now=new Date().toISOString
   const known = new Map((previous.items || []).map(item=>[item.id,item]));
   const fresh=[];
   for(const item of entries){
-    if (!matches(item.title,source) || known.has(item.id)) continue;
-    const entry={id:item.id,title:item.title.slice(0,200),link:item.link,observed:now};
+    if (!matches(item.title,source)) continue;
+    const old=known.get(item.id), published=publicationDate(item.published);
+    if (old) {
+      if (published) old.published=published;
+      continue;
+    }
+    const entry={id:item.id,title:item.title.slice(0,200),link:item.link,observed:now,published};
     fresh.push(entry); known.set(item.id,entry);
   }
   await kv.put(key,JSON.stringify({checked:now,items:[...fresh,...(previous.items || [])].slice(0,24)}));
@@ -202,14 +268,16 @@ function renderSettings(prefs) {
     "\n\n🔕 выключить, 🔔 включить. История продолжает обновляться.";
 }
 
-async function historyText(kv,platform) {
-  const selected = sources.filter(source=>!platform || PLATFORM[source.name]===platform);
+async function historyText(kv,{platform,days,language}={}) {
+  const selected = sources.filter(source=>(!platform || PLATFORM[source.name]===platform) && (!language || source.language===language));
   const archives = await Promise.all(selected.map(async source=>({source,archive:await kv.get("archive:"+source.name,"json")})));
-  const items = archives.flatMap(({source,archive})=>(archive?.items || []).map(item=>({...item,source:PLATFORM[source.name]})))
-    .sort((a,b)=>b.observed.localeCompare(a.observed)).slice(0,7);
-  if (!items.length) return "📚 Пока нет сохранённых публичных анонсов. После первой успешной проверки история заполнится доступными публикациями.";
-  return "📚 Последние сохранённые публичные анонсы\n\n" + items.map(item=>item.source+" · "+item.title+"\n"+item.link.slice(0,240)).join("\n\n")+
-    "\n\nЭто архив опубликованных новостей, не полный список программ.";
+  const all=archives.flatMap(({source,archive})=>(archive?.items || []).map(item=>({...item,source:PLATFORM[source.name]})));
+  const items=filterHistory(all,days).slice(0,6);
+  const title="📚 Публичные новости"+(days ? " за "+days+" дней" : "")+(language==="ru" ? " · русскоязычные" : "");
+  if (!items.length) return title+"\n\nПодходящих сохранённых публикаций пока нет."+
+    (days?" Фильтр включает только записи с подтверждённой датой публикации.":" После первой успешной проверки история заполнится доступными публикациями.");
+  return title+"\n\n"+items.map(item=>item.source+" · "+item.title+"\nДата публикации: "+publicationLabel(item.published)+"\n"+item.link.slice(0,240)).join("\n\n")+
+    "\n\nАрхив публичных новостей. Даты обнаружения не подменяют даты публикации.";
 }
 
 async function statusText(kv) {
@@ -239,12 +307,14 @@ export async function command(kv,raw) {
     }
     return {text:renderSettings(prefs),keyboard:settingsMenu(prefs)};
   }
-  if (text==="📚 История" || cmd==="/history") {
-    const requested=text.split(/\s+/)[1], platform=LABELS.find(v=>v.toLowerCase()===requested?.toLowerCase());
-    return {text:await historyText(kv,platform),keyboard:MAIN_MENU};
+  if (["📚 История","📚 Вся история","📅 5 дней","📅 10 дней","🇷🇺 Русские новости"].includes(text) || ["/history","/history5","/history10","/historyru"].includes(cmd)) {
+    const requested=text.split(/\s+/).slice(1).join(" "), platform=LABELS.find(v=>v.toLowerCase()===requested.toLowerCase());
+    const days=(text==="📅 5 дней" || cmd==="/history5")?5:(text==="📅 10 дней" || cmd==="/history10")?10:undefined;
+    const language=(text==="🇷🇺 Русские новости" || cmd==="/historyru" || requested==="ru")?"ru":undefined;
+    return {text:await historyText(kv,{platform,days,language}),keyboard:HISTORY_MENU};
   }
   if (text==="📊 Статус" || cmd==="/status") return {text:await statusText(kv),keyboard:MAIN_MENU};
-  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
   return {text:"👋 Бот публичных новостей. Выбери раздел меню.",keyboard:MAIN_MENU};
 }
 
@@ -317,7 +387,7 @@ export async function processSource(source, kv, read, notify, enabled=true) {
     for (const item of [...entries].reverse()) {
       if (known.has(item.id)) continue;
       if (enabled && matches(item.title,source)) {
-        await notify("📰 " + source.name + "\n" + item.title.slice(0,700) + "\n" + item.link.slice(0,2000) + "\n\nПубличная новость. Проверь условия программы в официальном источнике.");
+        await notify("📰 " + source.name + "\n" + item.title.slice(0,700) + "\nДата публикации: " + publicationLabel(item.published) + "\n" + item.link.slice(0,2000) + "\n\nПубличная новость. Проверь условия программы в официальном источнике.");
         count++;
       }
       known.add(item.id); changed = true;
