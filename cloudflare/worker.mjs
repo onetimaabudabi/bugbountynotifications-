@@ -113,21 +113,164 @@ async function readSource(source) {
   return parsePublicNews(await fetchText(source.news_page),source);
 }
 
-async function sendMessage(env, text) {
+async function telegram(env, method, params) {
   try {
     const token = env.TELEGRAM_BOT_TOKEN;
     if (!/^\d+:[A-Za-z0-9_-]+$/.test(token)) throw new Error();
-    const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage",{
+    const response = await fetch("https://api.telegram.org/bot" + token + "/" + method,{
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({chat_id:env.TELEGRAM_CHAT_ID,text,link_preview_options:{is_disabled:true}}),
-      signal:AbortSignal.timeout(TIMEOUT)
+      body:JSON.stringify(params), signal:AbortSignal.timeout(TIMEOUT)
     });
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error();
-  } catch { throw new Error("Telegram delivery failed"); }
+    return data.result;
+  } catch { throw new Error("Telegram API request failed"); }
 }
 
-export async function processSource(source, kv, read, notify) {
+async function sendMessage(env, text, keyboard) {
+  return telegram(env,"sendMessage",{
+    chat_id:env.TELEGRAM_CHAT_ID,text,link_preview_options:{is_disabled:true},
+    ...(keyboard ? {reply_markup:{keyboard,resize_keyboard:true}} : {})
+  });
+}
+
+const PLATFORM = {
+  "Intigriti Blog": "Intigriti",
+  "HackerOne News": "HackerOne",
+  "Bugcrowd News": "Bugcrowd",
+  "YesWeHack News": "YesWeHack"
+};
+const LABELS = Object.values(PLATFORM);
+const MAIN_MENU = [["📚 История","⚙️ Настройки"],["📊 Статус","ℹ️ Помощь"]];
+function settingsMenu(prefs) {
+  const button=label=>(prefs[label] ? "🔕 " : "🔔 ")+label;
+  return [[button("Intigriti"),button("HackerOne")],[button("Bugcrowd"),button("YesWeHack")],["🔙 Меню"]];
+}
+const PREFS_KEY = "menu:prefs:v1";
+
+export async function preferences(kv) {
+  const saved = await kv.get(PREFS_KEY,"json");
+  return Object.fromEntries(LABELS.map(label=>[label,saved?.[label] !== false]));
+}
+
+export async function recordHistory(kv,source,entries,now=new Date().toISOString()) {
+  const key = "archive:" + source.name;
+  const previous = await kv.get(key,"json") || {items:[]};
+  const known = new Map((previous.items || []).map(item=>[item.id,item]));
+  const fresh=[];
+  for(const item of entries){
+    if (!matches(item.title,source) || known.has(item.id)) continue;
+    const entry={id:item.id,title:item.title.slice(0,200),link:item.link,observed:now};
+    fresh.push(entry); known.set(item.id,entry);
+  }
+  await kv.put(key,JSON.stringify({checked:now,items:[...fresh,...(previous.items || [])].slice(0,24)}));
+}
+
+function renderSettings(prefs) {
+  return "⚙️ Уведомления\n\n" + LABELS.map(label=>(prefs[label] ? "✅ " : "⏸ ") + label).join("\n") +
+    "\n\n🔕 выключить, 🔔 включить. История продолжает обновляться.";
+}
+
+async function historyText(kv,platform) {
+  const selected = sources.filter(source=>!platform || PLATFORM[source.name]===platform);
+  const archives = await Promise.all(selected.map(async source=>({source,archive:await kv.get("archive:"+source.name,"json")})));
+  const items = archives.flatMap(({source,archive})=>(archive?.items || []).map(item=>({...item,source:PLATFORM[source.name]})))
+    .sort((a,b)=>b.observed.localeCompare(a.observed)).slice(0,7);
+  if (!items.length) return "📚 Пока нет сохранённых публичных анонсов. После первой успешной проверки история заполнится доступными публикациями.";
+  return "📚 Последние сохранённые публичные анонсы\n\n" + items.map(item=>item.source+" · "+item.title+"\n"+item.link.slice(0,240)).join("\n\n")+
+    "\n\nЭто архив опубликованных новостей, не полный список программ.";
+}
+
+async function statusText(kv) {
+  const prefs=await preferences(kv);
+  const rows=await Promise.all(sources.map(async source=>{
+    const row=await kv.get("archive:"+source.name,"json"), label=PLATFORM[source.name];
+    return (prefs[label]?"🔔 ":"⏸ ")+label+": "+(row?.checked?row.checked.slice(0,16).replace("T"," ")+" UTC":"проверка ещё не подтверждена");
+  }));
+  return "📊 Последняя успешная проверка каждого источника\n\n"+rows.join("\n")+"\n\nРасписание: каждый час.";
+}
+
+export async function command(kv,raw) {
+  const text=raw.trim();
+  const cmd=text.split(/\s+/)[0].split("@")[0].toLowerCase();
+  if (text==="⚙️ Настройки" || cmd==="/settings") {
+    const prefs=await preferences(kv);
+    return {text:renderSettings(prefs),keyboard:settingsMenu(prefs)};
+  }
+  const action=text.match(/^(🔕|🔔) (.+)$/u);
+  if (action && LABELS.includes(action[2])) {
+    const prefs=await preferences(kv);
+    const enabled=action[1]==="🔔";
+    if (prefs[action[2]]!==enabled) {
+      prefs[action[2]]=enabled;
+      await kv.put(PREFS_KEY,JSON.stringify(prefs));
+    }
+    return {text:renderSettings(prefs),keyboard:settingsMenu(prefs)};
+  }
+  if (text==="📚 История" || cmd==="/history") {
+    const requested=text.split(/\s+/)[1], platform=LABELS.find(v=>v.toLowerCase()===requested?.toLowerCase());
+    return {text:await historyText(kv,platform),keyboard:MAIN_MENU};
+  }
+  if (text==="📊 Статус" || cmd==="/status") return {text:await statusText(kv),keyboard:MAIN_MENU};
+  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /history — архив; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  return {text:"👋 Бот публичных новостей. Выбери раздел меню.",keyboard:MAIN_MENU};
+}
+
+function webhookConfig(env) {
+  try {
+    const url=new URL(env.TELEGRAM_WEBHOOK_URL);
+    const secret=env.TELEGRAM_WEBHOOK_SECRET;
+    if (url.protocol!=="https:" || !/^bugbountynotifications\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname) ||
+      url.username || url.password || url.port || url.search || url.hash || url.pathname!=="/telegram" ||
+      !/^[A-Za-z0-9_-]{32,128}$/.test(secret || "")) return null;
+    return {url:url.href,secret};
+  } catch { return null; }
+}
+
+async function registerWebhook(env) {
+  const config=webhookConfig(env);
+  if (!config) return;
+  const fingerprint=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(config.url+"|"+config.secret+"|"+env.TELEGRAM_BOT_TOKEN)))).map(n=>n.toString(16).padStart(2,"0")).join("");
+  if (await env.NEWS_STATE.get("menu:webhook:v1")===fingerprint) return;
+  await telegram(env,"setWebhook",{url:config.url,secret_token:config.secret,allowed_updates:["message"],max_connections:1});
+  await sendMessage(env,"✅ Интерактивное меню подключено. Нажми /start.",MAIN_MENU);
+  await env.NEWS_STATE.put("menu:webhook:v1",fingerprint);
+  console.log("Telegram menu connected");
+}
+
+export function acceptsMessage(update,chatID) {
+  const message=update?.message;
+  return message?.chat?.type==="private" && String(message.chat.id)===String(chatID) &&
+    String(message.from?.id)===String(chatID) && typeof message.text==="string";
+}
+
+async function webhook(request,env) {
+  const config=webhookConfig(env);
+  if (!config || request.method!=="POST" || new URL(request.url).pathname!=="/telegram" ||
+    request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==config.secret ||
+    !env.NEWS_STATE || !env.TELEGRAM_CHAT_ID) return new Response("Not found",{status:404});
+  if (Number(request.headers.get("content-length"))>65536) return new Response("Too large",{status:413});
+  let update;
+  try {
+    const raw=await request.text(); if(raw.length>65536) return new Response("Too large",{status:413});
+    update=JSON.parse(raw);
+  } catch { return new Response("Bad request",{status:400}); }
+  if (!acceptsMessage(update,env.TELEGRAM_CHAT_ID)) return new Response("OK");
+  // Telegram may retry deliveries. Keep a marker per recent update.
+  const key="menu:update:"+String(update.update_id);
+  if (await env.NEWS_STATE.get(key)) return new Response("OK");
+  try {
+    const result=await command(env.NEWS_STATE,update.message.text);
+    await sendMessage(env,result.text,result.keyboard);
+    await env.NEWS_STATE.put(key,"1",{expirationTtl:86400});
+    return new Response("OK");
+  } catch {
+    console.warn("Telegram menu request failed");
+    return new Response("Unavailable",{status:503});
+  }
+}
+
+export async function processSource(source, kv, read, notify, enabled=true) {
   const entries = await read(source);
   const key = "news:" + source.name;
   const previous = await kv.get(key,"json");
@@ -141,7 +284,7 @@ export async function processSource(source, kv, read, notify) {
   try {
     for (const item of [...entries].reverse()) {
       if (known.has(item.id)) continue;
-      if (matches(item.title,source)) {
+      if (enabled && matches(item.title,source)) {
         await notify("📰 " + source.name + "\n" + item.title.slice(0,700) + "\n" + item.link.slice(0,2000) + "\n\nПубличная новость. Проверь условия программы в официальном источнике.");
         count++;
       }
@@ -159,9 +302,15 @@ export default {
       console.warn("Configure NEWS_STATE and Telegram secrets before starting"); return;
     }
     let failed = false;
+    try { await registerWebhook(env); } catch { console.warn("Telegram menu setup failed"); }
+    const prefs=await preferences(env.NEWS_STATE);
     for (const source of sources) {
       try {
-        const count = await processSource(source,env.NEWS_STATE,readSource,text=>sendMessage(env,text));
+        const count = await processSource(source,env.NEWS_STATE,async current=>{
+          const entries=await readSource(current);
+          await recordHistory(env.NEWS_STATE,current,entries);
+          return entries;
+        },text=>sendMessage(env,text),prefs[PLATFORM[source.name]]);
         console.log(source.name + ": " + count + " new messages");
       } catch {
         failed = true; console.warn(source.name + ": source or delivery error");
@@ -169,5 +318,5 @@ export default {
     }
     if (failed) throw new Error("One or more sources failed; see source log");
   },
-  fetch() { return new Response("Not found", {status:404}); }
+  fetch(request,env) { return webhook(request,env); }
 };
