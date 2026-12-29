@@ -6,7 +6,7 @@ const source={name:"Demo",keywords:["announc","launch"],required_topics:["bug bo
 const item=(id,title)=>({id,title,link:"https://example.org/news/"+id});
 const fakeKV=()=>{
   const map=new Map();
-  return {get:async(k,type)=>map.has(k)?(type==="json"?JSON.parse(map.get(k)):map.get(k)):null,put:async(k,v)=>map.set(k,v)};
+  return {get:async(k,type)=>map.has(k)?(type==="json"?JSON.parse(map.get(k)):map.get(k)):null,put:async(k,v)=>map.set(k,v),delete:async k=>map.delete(k)};
 };
 test("RSS and Atom parsing",()=>{
   assert.equal(parseRSS('<rss><channel><item><title>Hello &amp; welcome</title><link>https://example.org/news/a/</link></item></channel></rss>')[0].id,"https://example.org/news/a");
@@ -85,4 +85,23 @@ test("setup-only event registers Telegram without checking news sources",async(t
   assert.match(calls[1].url,/sendMessage$/);
   await worker.scheduled({cron:"*/5 * * * *"},env);
   assert.equal(calls.length,2);
+});
+
+import {requestRefresh,claimRefresh,REFRESH_GAP} from "./worker.mjs";
+test("manual refresh queues once, consumes request and respects cooldown",async()=>{
+  const kv=fakeKV(),now=Date.now();
+  assert.match(await requestRefresh(kv,now),/Запрос принят/);
+  assert.match(await requestRefresh(kv,now+1000),/уже поставлен/);
+  assert.deepEqual(await claimRefresh(kv,true,now+2000),{run:true,manual:true});
+  assert.deepEqual(await claimRefresh(kv,true,now+3000),{run:false,manual:false});
+  assert.match(await requestRefresh(kv,now+5000),/Недавно уже была проверка/);
+  assert.deepEqual(await claimRefresh(kv,false,now+5000),{run:false,manual:false});
+  assert.match(await requestRefresh(kv,now+REFRESH_GAP+3000),/Запрос принят/);
+});
+test("menu refresh command queues owner-requested public review",async()=>{
+  const kv=fakeKV();
+  const result=await command(kv,"/refresh");
+  assert.match(result.text,/Запрос принят/);
+  assert.equal(result.keyboard[0][0],"🔄 Обновить");
+  assert.deepEqual(await claimRefresh(kv,true),{run:true,manual:true});
 });
