@@ -203,5 +203,131 @@
       "как взломать",
       "пошагов"
     ]
+  },
+  {
+    "name": "Kaspersky editorial",
+    "news_page": "https://habr.com/ru/companies/kaspersky/articles/",
+    "article_prefixes": [
+      "/ru/companies/kaspersky/articles/"
+    ],
+    "publication_time_tag": true,
+    "language": "ru",
+    "required_topics": [
+      "кибергигиен",
+      "информационная безопасность",
+      "защита данных",
+      "киберустойчив",
+      "обучение безопасности",
+      "ответственное раскрытие",
+      "безопасность данных",
+      "кибербезопасность",
+      "управление рисками"
+    ],
+    "excluded": [
+      "bug bounty",
+      "багбаунти",
+      "баг баунти",
+      "баг-баунти",
+      "вознаграждение",
+      "эксплойт",
+      "эксплуатация",
+      "cve-",
+      "write-up",
+      "взлом",
+      "атака",
+      "атаковать",
+      "пошагов",
+      "уязвимость",
+      "уязвимости",
+      "пентест",
+      "pentest",
+      "red team",
+      "payload",
+      "обход"
+    ]
+  },
+  {
+    "name": "Jet editorial",
+    "news_page": "https://habr.com/ru/companies/jetinfosystems/articles/",
+    "article_prefixes": [
+      "/ru/companies/jetinfosystems/articles/"
+    ],
+    "publication_time_tag": true,
+    "language": "ru",
+    "required_topics": [
+      "кибергигиен",
+      "информационная безопасность",
+      "защита данных",
+      "киберустойчив",
+      "обучение безопасности",
+      "ответственное раскрытие",
+      "безопасность данных",
+      "кибербезопасность",
+      "управление рисками"
+    ],
+    "excluded": [
+      "bug bounty",
+      "багбаунти",
+      "баг баунти",
+      "баг-баунти",
+      "вознаграждение",
+      "эксплойт",
+      "эксплуатация",
+      "cve-",
+      "write-up",
+      "взлом",
+      "атака",
+      "атаковать",
+      "пошагов",
+      "уязвимость",
+      "уязвимости",
+      "пентест",
+      "pentest",
+      "red team",
+      "payload",
+      "обход"
+    ]
+  },
+  {
+    "name": "Selectel editorial",
+    "news_page": "https://habr.com/ru/companies/selectel/articles/",
+    "article_prefixes": [
+      "/ru/companies/selectel/articles/"
+    ],
+    "publication_time_tag": true,
+    "language": "ru",
+    "required_topics": [
+      "кибергигиен",
+      "информационная безопасность",
+      "защита данных",
+      "киберустойчив",
+      "обучение безопасности",
+      "ответственное раскрытие",
+      "безопасность данных",
+      "кибербезопасность",
+      "управление рисками"
+    ],
+    "excluded": [
+      "bug bounty",
+      "багбаунти",
+      "баг баунти",
+      "баг-баунти",
+      "вознаграждение",
+      "эксплойт",
+      "эксплуатация",
+      "cve-",
+      "write-up",
+      "взлом",
+      "атака",
+      "атаковать",
+      "пошагов",
+      "уязвимость",
+      "уязвимости",
+      "пентест",
+      "pentest",
+      "red team",
+      "payload",
+      "обход"
+    ]
   }
 ]
