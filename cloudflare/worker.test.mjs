@@ -105,3 +105,37 @@ test("menu refresh command queues owner-requested public review",async()=>{
   assert.equal(result.keyboard[0][0],"🔄 Обновить");
   assert.deepEqual(await claimRefresh(kv,true),{run:true,manual:true});
 });
+
+import {publicationDate,filterHistory} from "./worker.mjs";
+test("publication date uses actual RSS/Atom published metadata, not updated",()=>{
+  const rss='<rss><channel><item><title>News</title><link>https://example.org/news/1</link><pubDate>Tue, 29 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>';
+  assert.equal(parseRSS(rss)[0].published,"2026-12-29T10:00:00.000Z");
+  const atom='<feed><entry><title>News</title><link href="https://example.org/news/1"/><updated>2026-12-29T10:00:00Z</updated></entry></feed>';
+  assert.equal(parseRSS(atom)[0].published,null);
+  assert.equal(publicationDate("yesterday"),null);
+  assert.equal(publicationDate("2026-02-31"),null);
+});
+test("date range excludes unknown and old dates even when discovered today",()=>{
+  const now=Date.parse("2026-12-29T12:00:00Z");
+  const entries=[{id:"today",published:"2026-12-29T09:00:00Z"},{id:"week",published:"2026-12-22T09:00:00Z"},{id:"old",published:"2026-12-10",observed:"2026-12-29"},{id:"unknown",observed:"2026-12-29"}];
+  assert.deepEqual(filterHistory(entries,5,now).map(i=>i.id),["today"]);
+  assert.deepEqual(filterHistory(entries,10,now).map(i=>i.id),["today","week"]);
+});
+test("archive backfills publication date for previously observed article",async()=>{
+  const kv=fakeKV(), source={name:"HackerOne News",keywords:["launch"]};
+  await recordHistory(kv,source,[item("test","Bug bounty launch")],"2026-12-29T01:00:00Z");
+  await recordHistory(kv,source,[{...item("test","Bug bounty launch"),published:"2026-12-25"}],"2026-12-29T02:00:00Z");
+  const archive=await kv.get("archive:HackerOne News","json");
+  assert.equal(archive.items.length,1);
+  assert.equal(archive.items[0].published,"2026-12-25T00:00:00.000Z");
+  assert.equal(archive.items[0].observed,"2026-12-29T01:00:00Z");
+});
+test("history menu includes Russian sources and date filters",async()=>{
+  const kv=fakeKV();
+  const result=await command(kv,"/history");
+  assert.deepEqual(result.keyboard[0],["📅 5 дней","📅 10 дней"]);
+  assert.match((await command(kv,"/history5")).text,/5 дней/);
+  assert.match((await command(kv,"/history10")).text,/10 дней/);
+  assert.match((await command(kv,"/historyru")).text,/русскоязычные/);
+  assert.equal((await preferences(kv))["BI.ZONE"],true);
+});
