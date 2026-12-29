@@ -201,7 +201,7 @@ const PLATFORM = {
   "Positive Technologies editorial": "Positive Technologies"
 };
 const LABELS = Object.values(PLATFORM);
-const MAIN_MENU = [["🔄 Обновить"],["📚 История","⚙️ Настройки"],["📊 Статус","ℹ️ Помощь"]];
+const MAIN_MENU = [["🔄 Обновить"],["📚 История","⭐ Избранное"],["🔎 Поиск","🌐 Перевод"],["⚙️ Настройки","📊 Статус"],["ℹ️ Помощь"]];
 function settingsMenu(prefs) {
   const button=label=>(prefs[label] ? "🔕 " : "🔔 ")+label;
   const rows=[]; for (let i=0;i<LABELS.length;i+=2) rows.push(LABELS.slice(i,i+2).map(button));
@@ -268,16 +268,89 @@ function renderSettings(prefs) {
     "\n\n🔕 выключить, 🔔 включить. История продолжает обновляться.";
 }
 
+const FAVORITES_KEY="menu:favorites:v1";
+const FAVORITES_LIMIT=50;
+const PAGE_SIZE=6;
+const TRANSLATE_LIMIT=30;
+
+async function articleRef(item) {
+  const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(item.source+"\n"+item.id));
+  return Array.from(new Uint8Array(bytes).slice(0,8),n=>n.toString(16).padStart(2,"0")).join("");
+}
+
+async function archiveItems(kv, {platform,language}={}) {
+  const selected=sources.filter(source=>(!platform || PLATFORM[source.name]===platform) && (!language || source.language===language));
+  const archives=await Promise.all(selected.map(async source=>({source,archive:await kv.get("archive:"+source.name,"json")})));
+  return archives.flatMap(({source,archive})=>(archive?.items || []).map(item=>({...item,source:PLATFORM[source.name],language:source.language})));
+}
+
+async function favorites(kv) {
+  const saved=await kv.get(FAVORITES_KEY,"json");
+  return Array.isArray(saved)?saved:[];
+}
+
+async function findArticle(kv,ref) {
+  const list=[...await favorites(kv),...await archiveItems(kv)];
+  for(const item of list) if((item.ref || await articleRef(item))===ref) return {...item,ref};
+  return null;
+}
+
+async function renderArticles(items,saved) {
+  const refs=new Set(saved.map(i=>i.ref));
+  return (await Promise.all(items.map(async item=>{
+    const ref=item.ref || await articleRef(item);
+    const action=refs.has(ref)?"✅ В избранном · /remove_"+ref:"⭐ /save_"+ref;
+    return item.source+" · "+item.title+"\nДата публикации: "+publicationLabel(item.published)+"\n"+item.link.slice(0,240)+"\n"+action+(item.language!=="ru"?" · 🌐 /translate_"+ref:"");
+  }))).join("\n\n");
+}
+
 async function historyText(kv,{platform,days,language}={}) {
-  const selected = sources.filter(source=>(!platform || PLATFORM[source.name]===platform) && (!language || source.language===language));
-  const archives = await Promise.all(selected.map(async source=>({source,archive:await kv.get("archive:"+source.name,"json")})));
-  const all=archives.flatMap(({source,archive})=>(archive?.items || []).map(item=>({...item,source:PLATFORM[source.name]})));
-  const items=filterHistory(all,days).slice(0,6);
+  const items=filterHistory(await archiveItems(kv,{platform,language}),days).slice(0,PAGE_SIZE);
   const title="📚 Публичные новости"+(days ? " за "+days+" дней" : "")+(language==="ru" ? " · русскоязычные" : "");
   if (!items.length) return title+"\n\nПодходящих сохранённых публикаций пока нет."+
     (days?" Фильтр включает только записи с подтверждённой датой публикации.":" После первой успешной проверки история заполнится доступными публикациями.");
-  return title+"\n\n"+items.map(item=>item.source+" · "+item.title+"\nДата публикации: "+publicationLabel(item.published)+"\n"+item.link.slice(0,240)).join("\n\n")+
+  return title+"\n\n"+await renderArticles(items,await favorites(kv))+
     "\n\nАрхив публичных новостей. Даты обнаружения не подменяют даты публикации.";
+}
+
+function normalizeSearch(value) { return value.normalize("NFKC").toLocaleLowerCase("ru").replaceAll("ё","е"); }
+
+async function searchText(kv,query,page=1) {
+  const terms=normalizeSearch(query.trim().slice(0,120)).split(/\s+/).filter(Boolean);
+  if(!terms.length) return "🔎 Поиск по сохранённым новостям. Введи слово или фразу, например /search конференция. Поиск только в локальном архиве.";
+  const found=filterHistory(await archiveItems(kv)).filter(item=>terms.every(term=>normalizeSearch(item.title+" "+item.source).includes(term)));
+  const pages=Math.max(1,Math.ceil(found.length/PAGE_SIZE));
+  page=Math.min(Math.max(1,page),pages);
+  const list=found.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE);
+  return "🔎 Результаты поиска: "+found.length+" · страница "+page+"/"+pages+"\n\n"+(list.length?await renderArticles(list,await favorites(kv)):"Ничего не найдено в сохранённых публикациях.")+
+    (pages>1?"\n\nДругие страницы: /search "+query.slice(0,120)+" | "+(page<pages?page+1:1):"");
+}
+
+async function favoritesText(kv,page=1) {
+  const saved=await favorites(kv);
+  const pages=Math.max(1,Math.ceil(saved.length/PAGE_SIZE));
+  page=Math.min(Math.max(1,page),pages);
+  return "⭐ Избранное: "+saved.length+" · страница "+page+"/"+pages+"\n\n"+(saved.length?await renderArticles(saved.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE),saved):"Пока пусто. Открой историю и нажми команду /save_ рядом с публикацией.")+
+    (pages>1?"\n\nДругие страницы: /favorites "+(page<pages?page+1:1):"");
+}
+
+async function translateTitle(kv,item,ai) {
+  if(item.language==="ru") return "🌐 Заголовок уже на русском:\n"+item.title;
+  const key="menu:translated:v1:"+item.ref;
+  const cached=await kv.get(key,"json");
+  if(cached?.title===item.title && typeof cached.text==="string") return "🌐 Перевод заголовка:\n"+cached.text+"\n\nОригинал: "+item.title;
+  if(!ai?.run) return "🌐 Перевод пока недоступен. Проверь привязку Workers AI (AI) в Cloudflare.";
+  const day=new Date().toISOString().slice(0,10), countKey="menu:translation-count:"+day;
+  const count=Number(await kv.get(countKey))||0;
+  if(count>=TRANSLATE_LIMIT) return "🌐 Дневной лимит переводов достигнут. Уже сохранённые переводы остаются доступны.";
+  await kv.put(countKey,String(count+1),{expirationTtl:172800});
+  try {
+    const result=await ai.run("@cf/meta/m2m100-1.2b",{text:item.title.slice(0,200),source_lang:"en",target_lang:"ru"});
+    const translated=typeof result?.translated_text==="string"?result.translated_text.trim().slice(0,500):"";
+    if(!translated) throw new Error("Empty translation");
+    await kv.put(key,JSON.stringify({title:item.title,text:translated}),{expirationTtl:2592000});
+    return "🌐 Перевод заголовка:\n"+translated+"\n\nОригинал: "+item.title;
+  } catch { return "🌐 Не удалось перевести заголовок. Попробуй позже; оригинал сохранён."; }
 }
 
 async function statusText(kv) {
@@ -289,9 +362,32 @@ async function statusText(kv) {
   return "📊 Последняя успешная проверка каждого источника\n\n"+rows.join("\n")+"\n\nРасписание: каждый час.";
 }
 
-export async function command(kv,raw) {
+export async function command(kv,raw,ai) {
   const text=raw.trim();
   const cmd=text.split(/\s+/)[0].split("@")[0].toLowerCase();
+  const articleAction=cmd.match(/^\/(save|remove|translate)_([a-f0-9]{16})$/);
+  if(articleAction) {
+    const [,action,ref]=articleAction;
+    const saved=await favorites(kv);
+    if(action==="remove") {
+      if(saved.some(i=>i.ref===ref)) await kv.put(FAVORITES_KEY,JSON.stringify(saved.filter(i=>i.ref!==ref)));
+      return {text:"⭐ Публикация удалена из избранного (если была сохранена).",keyboard:MAIN_MENU};
+    }
+    const item=await findArticle(kv,ref);
+    if(!item) return {text:"Публикация больше не доступна в архиве. Открой «История».",keyboard:MAIN_MENU};
+    if(action==="translate") return {text:await translateTitle(kv,item,ai),keyboard:MAIN_MENU};
+    if(saved.some(i=>i.ref===ref)) return {text:"⭐ Уже в избранном.",keyboard:MAIN_MENU};
+    if(saved.length>=FAVORITES_LIMIT) return {text:"⭐ Избранное заполнено (50 публикаций). Удали одну, чтобы сохранить новую.",keyboard:MAIN_MENU};
+    await kv.put(FAVORITES_KEY,JSON.stringify([item,...saved]));
+    return {text:"⭐ Добавлено в избранное:\n"+item.title,keyboard:MAIN_MENU};
+  }
+  if(text==="⭐ Избранное" || cmd==="/favorites") return {text:await favoritesText(kv,parseInt(text.split(/\s+/)[1],10)||1),keyboard:MAIN_MENU};
+  if(text==="🌐 Перевод" || cmd==="/translate") return {text:"🌐 Открой «История», «Поиск» или «Избранное» и нажми /translate_ рядом с английской публикацией. Переводится только заголовок.",keyboard:MAIN_MENU};
+  if(text==="🔎 Поиск" || cmd==="/search") {
+    const value=cmd==="/search"?text.replace(/^\S+\s*/,""):"";
+    const parts=value.match(/^(.*?)\s*\|\s*(\d+)$/);
+    return {text:await searchText(kv,parts?parts[1]:value,parts?Number(parts[2]):1),keyboard:MAIN_MENU};
+  }
   if (text==="🔄 Обновить" || cmd==="/refresh") return {text:await requestRefresh(kv),keyboard:MAIN_MENU};
   if (text==="⚙️ Настройки" || cmd==="/settings") {
     const prefs=await preferences(kv);
@@ -314,7 +410,8 @@ export async function command(kv,raw) {
     return {text:await historyText(kv,{platform,days,language}),keyboard:HISTORY_MENU};
   }
   if (text==="📊 Статус" || cmd==="/status") return {text:await statusText(kv),keyboard:MAIN_MENU};
-  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /favorites — избранное; /search слово — поиск по архиву; /translate — перевод заголовков; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  if(text && !text.startsWith("/") && text!=="🔙 Меню") return {text:await searchText(kv,text),keyboard:MAIN_MENU};
   return {text:"👋 Бот публичных новостей. Выбери раздел меню.",keyboard:MAIN_MENU};
 }
 
@@ -362,7 +459,7 @@ async function webhook(request,env) {
   const key="menu:update:"+String(update.update_id);
   if (await env.NEWS_STATE.get(key)) return new Response("OK");
   try {
-    const result=await command(env.NEWS_STATE,update.message.text);
+    const result=await command(env.NEWS_STATE,update.message.text,env.AI);
     await sendMessage(env,result.text,result.keyboard);
     await env.NEWS_STATE.put(key,"1",{expirationTtl:86400});
     return new Response("OK");
