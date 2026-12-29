@@ -244,3 +244,42 @@ test("authorized review webhook answers callback, sends next card and ignores re
   assert.equal((await worker.fetch(req(),env)).status,200);
   assert.equal(calls.length,2);
 });
+
+test("review card has text command fallback with same decision",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Conference announcement")]);
+  const card=await command(kv,"/review");
+  const approve=card.text.match(/\/approve_[a-f0-9]{16}/)[0];
+  assert.match((await command(kv,approve)).text,/Сохранено в/);
+  assert.match((await command(kv,"/approved")).text,/Подтверждённые публикации: 1/);
+});
+test("expired callback acknowledgement still saves decision and sends result",async(t)=>{
+  const kv=fakeKV(),calls=[];
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Conference announcement")]);
+  const card=await command(kv,"/review");
+  const env={TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32),TELEGRAM_CHAT_ID:"123",TELEGRAM_BOT_TOKEN:"123:test",NEWS_STATE:kv};
+  t.mock.method(globalThis,"fetch",async(url,params)=>{
+    calls.push({url,params:JSON.parse(params.body)});
+    if(url.endsWith("answerCallbackQuery")) return new Response(JSON.stringify({ok:false}),{status:400});
+    return new Response(JSON.stringify({ok:true,result:true}),{status:200});
+  });
+  const update={update_id:100,callback_query:{id:"expired",from:{id:123},message:{chat:{id:123,type:"private"}},data:card.inlineKeyboard[0][1].callback_data}};
+  const req=new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",headers:{"X-Telegram-Bot-Api-Secret-Token":env.TELEGRAM_WEBHOOK_SECRET},body:JSON.stringify(update)});
+  assert.equal((await worker.fetch(req,env)).status,200);
+  assert.match(calls[0].url,/answerCallbackQuery$/);
+  assert.match(calls[1].params.text,/На проверке: 0/);
+});
+test("start repairs webhook subscription to callback queries",async(t)=>{
+  const kv=fakeKV(),calls=[];
+  const env={TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32),TELEGRAM_CHAT_ID:"123",TELEGRAM_BOT_TOKEN:"123:test",NEWS_STATE:kv};
+  t.mock.method(globalThis,"fetch",async(url,params)=>{
+    calls.push({url,params:JSON.parse(params.body)});
+    return new Response(JSON.stringify({ok:true,result:true}),{status:200});
+  });
+  const update={update_id:101,message:{chat:{id:123,type:"private"},from:{id:123},text:"/start"}};
+  const req=new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",headers:{"X-Telegram-Bot-Api-Secret-Token":env.TELEGRAM_WEBHOOK_SECRET},body:JSON.stringify(update)});
+  assert.equal((await worker.fetch(req,env)).status,200);
+  assert.match(calls[0].url,/setWebhook$/);
+  assert.deepEqual(calls[0].params.allowed_updates,["message","callback_query"]);
+  assert.match(calls[1].params.text,/Кнопки обновлены/);
+});
