@@ -345,3 +345,42 @@ test("hourly rotation covers all twenty sources across three hours",()=>{
   for(const batch of batches) assert.equal(batch.filter(s=>!Number.isInteger(s.rotation_group)).length,9);
   assert.deepEqual(sourcesForCheck(start+3*3600000),batches[0]);
 });
+
+import {refreshReport} from "./worker.mjs";
+test("first archive save can have zero notifications and a nonempty review queue",async()=>{
+  const kv=fakeKV(), source={name:"Positive Technologies editorial"};
+  const articles=[{...item("a","Новость о конференции"),published:"2026-12-15T00:00:00Z"}];
+  let stats;
+  const delivered=await processSource(source,kv,async()=>{
+    stats=await recordHistory(kv,source,articles);
+    return articles;
+  },()=>assert.fail("first refresh should not send historical notifications"));
+  assert.equal(delivered,0);
+  assert.equal(stats.newSaved,1);
+  const text=await refreshReport(kv,[],stats.newSaved,delivered,new Map([[source.name,stats.items]]));
+  assert.match(text,/Новых записей в архиве за эту проверку: 1/);
+  assert.match(text,/Отправлено уведомлений: 0/);
+  assert.match(text,/На проверке \(весь архив\): 1/);
+  const again=await recordHistory(kv,source,articles);
+  assert.equal(again.newSaved,0);
+  assert.equal(again.total,1);
+  assert.match(await refreshReport(kv,[],0,0),/На проверке \(весь архив\): 1/);
+});
+test("report uses newly written archive snapshot even if KV read is stale",async()=>{
+  const kv=fakeKV(), source={name:"HackerOne News"};
+  const stats=await recordHistory(kv,source,[item("a","Editorial article")]);
+  await kv.delete("archive:HackerOne News");
+  assert.match(await refreshReport(kv,[],1,0,new Map([[source.name,stats.items]])),/Всего записей в архиве: 1/);
+  assert.match(await refreshReport(kv,[],1,0,new Map([[source.name,stats.items]])),/На проверке \(весь архив\): 1/);
+});
+test("search normalizes Bug Bounty spelling in saved editorial headlines",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"Positive Technologies editorial"},[item("ru","ИИ-агенты в багбаунти")]);
+  await recordHistory(kv,{name:"HackerOne News"},[item("en","Bug Bounty editorial conference")]);
+  for(const query of ["bug bounty","bug-bounty","bugbounty","багбаунти","баг баунти"]) {
+    const result=await command(kv,"/search "+query);
+    assert.match(result.text,/Результаты поиска: 2/);
+    assert.match(result.text,/ИИ-агенты в багбаунти/);
+  }
+  assert.match((await command(kv,"/searchru bug bounty")).text,/Результаты поиска: 1/);
+});
