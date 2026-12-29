@@ -228,33 +228,26 @@ const REFRESH_REQUEST = "menu:refresh-request:v1";
 const LAST_CHECK_START = "news:last-check-start:v1";
 export const REFRESH_GAP = 30 * 60 * 1000;
 
-async function refreshSnapshot(kv,message) {
-  const all=await archiveItems(kv);
-  const pending=await reviewQueue(kv,await reviewState(kv),all);
-  return message+"\n\n📚 Сейчас в сохранённом архиве: "+all.length+"\n🕓 На проверке: "+pending.length+"\n\n/history — открыть историю\n/review — открыть очередь";
-}
+const REFRESH_REQUEST_LIFETIME = 60 * 60 * 1000;
 
 export async function requestRefresh(kv, now=Date.now()) {
   const pending=await kv.get(REFRESH_REQUEST,"json");
-  if (Number.isFinite(pending) && now-pending < REFRESH_GAP)
-    return refreshSnapshot(kv,"🔄 Запрос уже поставлен в очередь. Показываю сохранённые данные прямо сейчас, новый отчёт придёт после проверки.");
+  if (Number.isFinite(pending) && now-pending < REFRESH_REQUEST_LIFETIME)
+    return "🔄 Запрос уже поставлен в очередь. Повторно сайты не запрашиваю. Новый отчёт придёт после проверки.";
   const last=await kv.get(LAST_CHECK_START,"json");
-  if (Number.isFinite(last) && now-last < REFRESH_GAP) {
-    return refreshSnapshot(kv,"ℹ️ Недавно уже была проверка. Показываю текущий архив сразу, без повторного запроса к сайтам.");
-  }
-  await kv.put(REFRESH_REQUEST,JSON.stringify(now),{expirationTtl:3600});
-  return refreshSnapshot(kv,"🔄 Запрос принят. Публичные новостные источники будут проверены при ближайшем запуске служебной задачи (обычно в течение 5 минут). Затем пришлю результат. Пока доступны сохранённые данные:");
+  await kv.put(REFRESH_REQUEST,JSON.stringify(now),{expirationTtl:REFRESH_REQUEST_LIFETIME/1000});
+  if (Number.isFinite(last) && now-last < REFRESH_GAP)
+    return "🔄 Запрос принят. Он сохранён до следующей разрешённой проверки подключённых новостных сайтов. После фактического чтения источников пришлю новый отчёт.";
+  return "🔄 Запрос принят. Публичные новостные источники будут проверены при ближайшем запуске служебной задачи (обычно в течение 5 минут). Затем пришлю новый отчёт.";
 }
 
 export async function claimRefresh(kv,setupOnly,now=Date.now()) {
   const pending=await kv.get(REFRESH_REQUEST,"json");
-  const manual=Number.isFinite(pending) && now-pending < REFRESH_GAP;
+  const manual=Number.isFinite(pending) && now-pending < REFRESH_REQUEST_LIFETIME;
   if (setupOnly && !manual) return {run:false,manual:false};
   const last=await kv.get(LAST_CHECK_START,"json");
-  if (Number.isFinite(last) && now-last < REFRESH_GAP) {
-    if (manual) await kv.delete(REFRESH_REQUEST);
-    return {run:false,manual};
-  }
+  // Leave one owner-requested job pending during the existing minimum interval.
+  if (Number.isFinite(last) && now-last < REFRESH_GAP) return {run:false,manual:false};
   await kv.put(LAST_CHECK_START,JSON.stringify(now));
   if (manual) await kv.delete(REFRESH_REQUEST);
   return {run:true,manual};
@@ -641,10 +634,7 @@ export default {
     try { await registerWebhook(env); } catch { console.warn("Telegram menu setup failed"); }
     // The setup event reads news only for an explicitly queued owner request.
     const job=await claimRefresh(env.NEWS_STATE,_event.cron===SETUP_CRON);
-    if (!job.run) {
-      if(job.manual) await sendMessage(env,"ℹ️ Новости уже проверялись недавно. Смотри «История» и «Статус».",MAIN_MENU);
-      return;
-    }
+    if (!job.run) return;
     const report=[], snapshots=new Map();
     let newSaved=0,sent=0;
     const prefs=await preferences(env.NEWS_STATE);
