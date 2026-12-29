@@ -41,6 +41,27 @@ class BotTests(unittest.TestCase):
                 bot.process_feed(source, state, fail, lambda _: latest)
             self.assertEqual(bot.process_feed(source, bot.load_state(), lambda _: None, lambda _: latest), 1)
 
+    def test_public_news_html(self):
+        raw = b'<a href="/news/demo"><h2>Introducing a new bug bounty program</h2> Read More -&gt;</a><a href="/news/demo">Read More</a><a href="https://other.example/news/demo">Unrelated external link</a><a href="/programs/demo">Not an article link</a>'
+        entries = bot.parse_news_page(raw, "Demo", "https://example.org/blog/news", ["/news/"])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["link"], "https://example.org/news/demo")
+        self.assertEqual(entries[0]["title"], "Introducing a new bug bounty program")
+
+    def test_source_fallback(self):
+        source = {"name":"Demo", "url":"https://example.org/feed", "news_page":"https://example.org/blog/news", "article_prefixes":["/news/"]}
+        def fetcher(url):
+            if url.endswith("/feed"):
+                raise ValueError("unavailable")
+            return b'<a href="/news/demo">Public editorial headline</a>'
+        self.assertEqual(bot.read_source(source, fetcher)[0]["title"], "Public editorial headline")
+
+    def test_announcement_filter(self):
+        kwargs = dict(keywords=["launch","announc"], required_topics=["bug bounty"], excluded=["roundup"])
+        self.assertTrue(bot.matches("Announcing a bug bounty initiative", **kwargs))
+        self.assertFalse(bot.matches("Announcing a new software release", **kwargs))
+        self.assertFalse(bot.matches("Bug bounty launch roundup", **kwargs))
+
     def test_bad_xml(self):
         with self.assertRaises(ValueError):
             bot.parse_feed(b'<!DOCTYPE rss><rss/>', "test")
