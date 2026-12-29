@@ -201,3 +201,46 @@ test("translation daily limit does not invoke AI and Russian titles do not reque
   assert.match((await command(kv,cmd,{run:async()=>{calls++;}})).text,/Дневной лимит/);
   assert.equal(calls,0);
 });
+
+import {reviewDecision,acceptsReviewCallback} from "./worker.mjs";
+test("editorial review allows approve and reject once, with separate saved collection",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Conference announcement"),item("b","Editorial update")]);
+  const pending=await command(kv,"🕓 На проверке");
+  assert.match(pending.text,/На проверке: 2/);
+  assert.equal(pending.inlineKeyboard[0][0].text,"✅ Подтвердить");
+  const ref=pending.inlineKeyboard[0][0].callback_data.split(":")[2];
+  const next=await reviewDecision(kv,"approve",ref);
+  assert.match(next.text,/Сохранено в/);
+  assert.match(next.text,/На проверке: 1/);
+  assert.match((await reviewDecision(kv,"reject",ref)).text,/уже сохранено/);
+  const rejectRef=next.inlineKeyboard[0][1].callback_data.split(":")[2];
+  assert.match((await reviewDecision(kv,"reject",rejectRef)).text,/На проверке: 0/);
+  assert.match((await command(kv,"/approved")).text,/Подтверждённые публикации: 1/);
+  await kv.delete("archive:HackerOne News");
+  assert.match((await command(kv,"/approved")).text,/Conference announcement/);
+});
+test("review callback requires exact owner's private chat and known action format",()=>{
+  const base={id:"c",from:{id:123},message:{chat:{id:123,type:"private"}},data:"review:approve:"+"a".repeat(16)};
+  assert.equal(acceptsReviewCallback({callback_query:base},"123"),true);
+  assert.equal(acceptsReviewCallback({callback_query:{...base,from:{id:42}}},"123"),false);
+  assert.equal(acceptsReviewCallback({callback_query:{...base,message:{chat:{id:123,type:"group"}}}},"123"),false);
+  assert.equal(acceptsReviewCallback({callback_query:{...base,data:"other:approve:"+"a".repeat(16)}},"123"),false);
+});
+test("authorized review webhook answers callback, sends next card and ignores replay",async(t)=>{
+  const kv=fakeKV(),calls=[];
+  await recordHistory(kv,{name:"HackerOne News"},[item("a","Conference announcement")]);
+  const card=await command(kv,"/review");
+  const env={TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32),TELEGRAM_CHAT_ID:"123",TELEGRAM_BOT_TOKEN:"123:test",NEWS_STATE:kv};
+  t.mock.method(globalThis,"fetch",async(url,params)=>{
+    calls.push({url,params:JSON.parse(params.body)});
+    return new Response(JSON.stringify({ok:true,result:true}),{status:200});
+  });
+  const update={update_id:99,callback_query:{id:"abc",from:{id:123},message:{chat:{id:123,type:"private"}},data:card.inlineKeyboard[0][0].callback_data}};
+  const req=()=>new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",headers:{"X-Telegram-Bot-Api-Secret-Token":env.TELEGRAM_WEBHOOK_SECRET},body:JSON.stringify(update)});
+  assert.equal((await worker.fetch(req(),env)).status,200);
+  assert.match(calls[0].url,/answerCallbackQuery$/);
+  assert.match(calls[1].params.text,/На проверке: 0/);
+  assert.equal((await worker.fetch(req(),env)).status,200);
+  assert.equal(calls.length,2);
+});
