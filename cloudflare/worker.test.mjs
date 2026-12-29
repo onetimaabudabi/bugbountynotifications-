@@ -323,3 +323,25 @@ test("new editorial sources are clearly labeled and enabled in settings",async()
   assert.equal(prefs["Инфосистемы Джет"],true);
   assert.equal(prefs.Selectel,true);
 });
+
+import feedConfig from "../feeds.json" with {type:"json"};
+import {sourcesForCheck} from "./worker.mjs";
+test("twenty unique public editorial sources with sixteen Russian-language feeds",async()=>{
+  assert.equal(feedConfig.length,20);
+  assert.equal(new Set(feedConfig.map(s=>s.name)).size,20);
+  assert.equal(feedConfig.filter(s=>s.language==="ru").length,16);
+  assert.equal(Object.keys(await preferences(fakeKV())).length,20);
+  for(const entry of feedConfig.filter(s=>Number.isInteger(s.rotation_group))) {
+    assert.match(entry.news_page,/^https:\/\/habr\.com\/ru\/companies\/[A-Za-z0-9_-]+\/articles\/$/);
+    assert.equal(matches("Кибергигиена и защита данных в компании",entry),true);
+    assert.equal(matches("Кибербезопасность: запуск программы bug bounty",entry),false);
+  }
+});
+test("hourly rotation covers all twenty sources across three hours",()=>{
+  const start=Date.parse("2026-12-29T06:17:00Z");
+  const batches=[0,1,2].map(n=>sourcesForCheck(start+n*3600000));
+  assert.equal(new Set(batches.flat().map(s=>s.name)).size,20);
+  assert.deepEqual(batches.map(batch=>batch.length),[13,13,12]);
+  for(const batch of batches) assert.equal(batch.filter(s=>!Number.isInteger(s.rotation_group)).length,9);
+  assert.deepEqual(sourcesForCheck(start+3*3600000),batches[0]);
+});
