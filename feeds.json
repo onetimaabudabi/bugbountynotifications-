@@ -2,6 +2,152 @@
   {
     "name": "Intigriti Blog",
     "url": "https://www.intigriti.com/blog/feed",
-    "keywords": ["bug bounty", "announcement", "program", "launch"]
+    "keywords": [
+      "launch",
+      "announc",
+      "introduc",
+      "new ",
+      "opens ",
+      "opening ",
+      "expan",
+      "renew",
+      "join",
+      "partner",
+      "available",
+      "update",
+      "welcom"
+    ],
+    "required_topics": [
+      "bug bounty",
+      "vulnerability disclosure",
+      "bug-bounty",
+      "bounty program"
+    ],
+    "excluded": [
+      "roundup",
+      "what is",
+      "how to",
+      "cve-",
+      "write-up",
+      "walkthrough",
+      "tutorial"
+    ]
+  },
+  {
+    "name": "HackerOne News",
+    "url": "https://www.hackerone.com/blog.rss",
+    "news_page": "https://www.hackerone.com/blog/topic/hackerone-news",
+    "article_prefixes": [
+      "/blog/"
+    ],
+    "link_identity": true,
+    "keywords": [
+      "launch",
+      "announc",
+      "introduc",
+      "new ",
+      "opens ",
+      "opening ",
+      "expan",
+      "renew",
+      "join",
+      "partner",
+      "available",
+      "update",
+      "welcom"
+    ],
+    "required_topics": [
+      "bug bounty",
+      "vulnerability disclosure",
+      "bug-bounty",
+      "bounty program"
+    ],
+    "excluded": [
+      "roundup",
+      "what is",
+      "how to",
+      "cve-",
+      "write-up",
+      "walkthrough",
+      "tutorial"
+    ]
+  },
+  {
+    "name": "Bugcrowd News",
+    "url": "https://www.bugcrowd.com/feed/",
+    "news_page": "https://www.bugcrowd.com/blog/",
+    "article_prefixes": [
+      "/blog/"
+    ],
+    "link_identity": true,
+    "keywords": [
+      "launch",
+      "announc",
+      "introduc",
+      "new ",
+      "opens ",
+      "opening ",
+      "expan",
+      "renew",
+      "join",
+      "partner",
+      "available",
+      "update",
+      "welcom"
+    ],
+    "required_topics": [
+      "bug bounty",
+      "vulnerability disclosure",
+      "bug-bounty",
+      "bounty program"
+    ],
+    "excluded": [
+      "roundup",
+      "what is",
+      "how to",
+      "cve-",
+      "write-up",
+      "walkthrough",
+      "tutorial"
+    ]
+  },
+  {
+    "name": "YesWeHack News",
+    "news_page": "https://www.yeswehack.com/blog/news",
+    "article_prefixes": [
+      "/news/",
+      "/en/news/"
+    ],
+    "link_identity": true,
+    "keywords": [
+      "launch",
+      "announc",
+      "introduc",
+      "new ",
+      "opens ",
+      "opening ",
+      "expan",
+      "renew",
+      "join",
+      "partner",
+      "available",
+      "update",
+      "welcom"
+    ],
+    "required_topics": [
+      "bug bounty",
+      "vulnerability disclosure",
+      "bug-bounty",
+      "bounty program"
+    ],
+    "excluded": [
+      "roundup",
+      "what is",
+      "how to",
+      "cve-",
+      "write-up",
+      "walkthrough",
+      "tutorial"
+    ]
   }
 ]
