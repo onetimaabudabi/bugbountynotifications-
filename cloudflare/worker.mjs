@@ -350,12 +350,12 @@ async function reviewQueue(kv,state) {
   return tagged.filter(item=>!reviewed.has(item.ref));
 }
 
-async function reviewCard(kv,note="",savedState) {
+async function reviewCard(kv,note="",savedState,remaining) {
   const state=savedState || await reviewState(kv);
-  const items=await reviewQueue(kv,state), item=items[0];
+  const items=remaining || await reviewQueue(kv,state), item=items[0];
   const start=note?note+"\n\n":"";
   if(!item) return {text:start+"🕓 На проверке: 0\nВсе доступные редакционные публикации просмотрены.",keyboard:MAIN_MENU};
-  return {text:start+"🕓 На проверке: "+items.length+"\n\n"+item.source+" · "+item.title+"\nДата публикации: "+publicationLabel(item.published)+"\n"+item.link.slice(0,1000)+"\n\nПодтверждение сохраняет публикацию, а не проверяет достоверность её содержания.",inlineKeyboard:[[{text:"✅ Подтвердить",callback_data:"review:approve:"+item.ref},{text:"❌ Отклонить",callback_data:"review:reject:"+item.ref}]]};
+  return {text:start+"🕓 На проверке: "+items.length+"\n\n"+item.source+" · "+item.title+"\nДата публикации: "+publicationLabel(item.published)+"\n"+item.link.slice(0,1000)+"\n\nПодтверждение сохраняет публикацию, а не проверяет достоверность её содержания.\nЕсли кнопки не работают, нажми: /approve_"+item.ref+" или /reject_"+item.ref,inlineKeyboard:[[{text:"✅ Подтвердить",callback_data:"review:approve:"+item.ref},{text:"❌ Отклонить",callback_data:"review:reject:"+item.ref}]]};
 }
 
 async function approvedText(kv,page=1) {
@@ -369,7 +369,8 @@ export async function reviewDecision(kv,action,ref) {
   if(!["approve","reject"].includes(action) || !/^[a-f0-9]{16}$/.test(ref)) return {text:"Недействительное действие.",keyboard:MAIN_MENU};
   const state=await reviewState(kv);
   if(state.approved.some(item=>item.ref===ref) || state.rejected.includes(ref)) return reviewCard(kv,"ℹ️ Решение по этой публикации уже сохранено.");
-  const item=(await reviewQueue(kv,state)).find(item=>item.ref===ref);
+  const queue=await reviewQueue(kv,state);
+  const item=queue.find(item=>item.ref===ref);
   if(!item) return reviewCard(kv,"ℹ️ Публикация больше не доступна в архиве.");
   if(action==="approve") {
     if(state.approved.length>=REVIEW_APPROVED_LIMIT) return {text:"Достигнут лимит подтверждённых публикаций (100). Новая запись не сохранена.",keyboard:MAIN_MENU};
@@ -378,7 +379,7 @@ export async function reviewDecision(kv,action,ref) {
     state.rejected=[ref,...state.rejected].slice(0,REVIEW_REJECTED_LIMIT);
   }
   await kv.put(REVIEW_KEY,JSON.stringify(state));
-  return reviewCard(kv,action==="approve"?"✅ Сохранено в «Подтверждённые».":"❌ Убрано из очереди проверки.",state);
+  return reviewCard(kv,action==="approve"?"✅ Сохранено в «Подтверждённые».":"❌ Убрано из очереди проверки.",state,queue.filter(i=>i.ref!==ref));
 }
 
 async function translateTitle(kv,item,ai) {
@@ -412,6 +413,8 @@ async function statusText(kv) {
 export async function command(kv,raw,ai) {
   const text=raw.trim();
   const cmd=text.split(/\s+/)[0].split("@")[0].toLowerCase();
+  const reviewAction=cmd.match(/^\/(approve|reject)_([a-f0-9]{16})$/);
+  if(reviewAction) return reviewDecision(kv,reviewAction[1],reviewAction[2]);
   const articleAction=cmd.match(/^\/(save|remove|translate)_([a-f0-9]{16})$/);
   if(articleAction) {
     const [,action,ref]=articleAction;
@@ -475,14 +478,14 @@ function webhookConfig(env) {
   } catch { return null; }
 }
 
-async function registerWebhook(env) {
+async function registerWebhook(env,{force=false,announce=true}={}) {
   const config=webhookConfig(env);
   if (!config) { console.warn("Telegram webhook URL or secret missing or invalid"); return; }
   const fingerprint=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(config.url+"|"+config.secret+"|"+env.TELEGRAM_BOT_TOKEN)))).map(n=>n.toString(16).padStart(2,"0")).join("");
-  if (await env.NEWS_STATE.get("menu:webhook:v2")===fingerprint) { console.log("Telegram menu already registered"); return; }
+  if (!force && await env.NEWS_STATE.get("menu:webhook:v3")===fingerprint) { console.log("Telegram menu already registered"); return; }
   await telegram(env,"setWebhook",{url:config.url,secret_token:config.secret,allowed_updates:["message","callback_query"],max_connections:1});
-  await sendMessage(env,"✅ Интерактивное меню подключено. Нажми /start.",MAIN_MENU);
-  await env.NEWS_STATE.put("menu:webhook:v2",fingerprint);
+  await env.NEWS_STATE.put("menu:webhook:v3",fingerprint);
+  if(announce) await sendMessage(env,"✅ Интерактивное меню подключено. Нажми /start.",MAIN_MENU);
   console.log("Telegram menu connected");
 }
 
@@ -518,9 +521,19 @@ async function webhook(request,env) {
     let result;
     if(isReview) {
       const [,action,ref]=update.callback_query.data.split(":");
+      try { await telegram(env,"answerCallbackQuery",{callback_query_id:update.callback_query.id}); }
+      catch { console.warn("Telegram review acknowledgement failed; continuing with decision"); }
+      console.log("Authorized editorial review callback received");
       result=await reviewDecision(env.NEWS_STATE,action,ref);
-      await telegram(env,"answerCallbackQuery",{callback_query_id:update.callback_query.id});
-    } else result=await command(env.NEWS_STATE,update.message.text,env.AI);
+    } else {
+      const cmd=update.message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
+      if(cmd==="/start" || cmd==="/repair_menu") {
+        let repaired=false;
+        try { await registerWebhook(env,{force:true,announce:false}); repaired=true; }
+        catch { console.warn("Telegram button registration repair failed"); }
+        result={text:repaired?"✅ Меню подключено. Кнопки обновлены. Выбери раздел.":"Меню доступно. Не удалось обновить регистрацию кнопок; используй текстовые команды под карточкой.",keyboard:MAIN_MENU};
+      } else result=await command(env.NEWS_STATE,update.message.text,env.AI);
+    }
     await sendMessage(env,result.text,result.keyboard,result.inlineKeyboard);
     await env.NEWS_STATE.put(key,"1",{expirationTtl:86400});
     return new Response("OK");
