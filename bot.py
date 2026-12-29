@@ -5,6 +5,8 @@ import logging
 import os
 from pathlib import Path
 import sys
+import re
+from html.parser import HTMLParser
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -23,7 +25,7 @@ def https_url(value):
 def fetch(url):
     if not https_url(url):
         raise ValueError("HTTPS required")
-    req = urllib.request.Request(url, headers={"User-Agent": "PublicNewsDigest/1.0", "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"})
+    req = urllib.request.Request(url, headers={"User-Agent": "PublicNewsDigest/1.0", "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
         if not https_url(response.geturl()):
             raise ValueError("Unexpected redirect")
@@ -45,7 +47,12 @@ def child_text(node, names):
     return ""
 
 
-def parse_feed(data, source):
+def canonical_article_link(link):
+    parts = urllib.parse.urlsplit(link)
+    return urllib.parse.urlunsplit(("https", parts.netloc.lower(), parts.path.rstrip("/") or "/", "", ""))
+
+
+def parse_feed(data, source, link_identity=False):
     if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
         raise ValueError("Unsupported XML declaration")
     root = ET.fromstring(data)
@@ -64,12 +71,75 @@ def parse_feed(data, source):
                     break
         if not title or not https_url(link):
             continue
-        identity = child_text(node, ["guid", "id"]) or link
+        identity = canonical_article_link(link) if link_identity else child_text(node, ["guid", "id"]) or link
         key = hashlib.sha256(f"{source}:{identity}".encode()).hexdigest()
         entries.append({"key": key, "title": title, "link": link})
     if not entries:
         raise ValueError("No readable entries")
     return entries
+
+
+class NewsLinks(HTMLParser):
+    """Read article labels and links from public editorial pages only."""
+    def __init__(self, base, prefixes):
+        super().__init__(convert_charrefs=True)
+        self.base = base
+        self.prefixes = prefixes
+        self.current = None
+        self.articles = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        attrs = dict(attrs)
+        link = urllib.parse.urljoin(self.base, attrs.get("href", ""))
+        parts = urllib.parse.urlsplit(link)
+        if not https_url(link) or parts.hostname != urllib.parse.urlsplit(self.base).hostname:
+            return
+        if not any(parts.path.startswith(prefix) and parts.path[len(prefix):].strip("/")
+                   for prefix in self.prefixes):
+            return
+        link = canonical_article_link(link)
+        self.current = (link, [attrs.get("aria-label", ""), attrs.get("title", "")])
+
+    def handle_data(self, data):
+        if self.current:
+            self.current[1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag != "a" or not self.current:
+            return
+        link, parts = self.current
+        self.current = None
+        title = " ".join(" ".join(parts).split())
+        title = re.sub(r"\s*(read more|continue reading|read the post|learn more)\s*[→>–-]*$", "", title, flags=re.I).strip()
+        if len(title) < 12:
+            return
+        if link not in self.articles or len(title) > len(self.articles[link]):
+            self.articles[link] = title
+
+
+def parse_news_page(data, source, page, prefixes):
+    parser = NewsLinks(page, prefixes)
+    parser.feed(data.decode("utf-8", errors="replace"))
+    results = [{"key": hashlib.sha256(f"{source}:{link}".encode()).hexdigest(),
+                "title": title, "link": link}
+               for link, title in parser.articles.items()]
+    if not results:
+        raise ValueError("No readable editorial links")
+    return results
+
+
+def read_source(source, fetcher=fetch):
+    if source.get("url"):
+        try:
+            return parse_feed(fetcher(source["url"]), source["name"], source.get("link_identity", False))
+        except Exception:
+            if not source.get("news_page"):
+                raise
+            logging.warning("%s: RSS unavailable; trying public news page", source["name"])
+    page = source["news_page"]
+    return parse_news_page(fetcher(page), source["name"], page, source["article_prefixes"])
 
 
 def send_telegram(token, chat_id, message):
@@ -101,13 +171,16 @@ def save_state(state):
     tmp.replace(STATE)
 
 
-def matches(title, keywords):
-    return not keywords or any(word.casefold() in title.casefold() for word in keywords)
+def matches(title, keywords, required_topics=None, excluded=None):
+    value = title.casefold()
+    return ((not keywords or any(word.casefold() in value for word in keywords))
+            and (not required_topics or any(word.casefold() in value for word in required_topics))
+            and not any(word.casefold() in value for word in (excluded or [])))
 
 
 def process_feed(source, state, notify, fetcher=fetch):
     name = source["name"]
-    entries = parse_feed(fetcher(source["url"]), name)
+    entries = read_source(source, fetcher)
     previous = state.get(name)
     if previous is None:
         # Start from current articles; do not dump old news on first run.
@@ -118,7 +191,9 @@ def process_feed(source, state, notify, fetcher=fetch):
     new = [entry for entry in reversed(entries) if entry["key"] not in known]
     count = 0
     for entry in new:
-        if matches(entry["title"], source.get("keywords", [])):
+        if entry["key"] in known:
+            continue
+        if matches(entry["title"], source.get("keywords", []), source.get("required_topics"), source.get("excluded")):
             notify(f"📰 {name}\n{entry['title'][:700]}\n{entry['link'][:2000]}\n\nПубличная новость. Проверь условия программы в официальном источнике.")
             count += 1
         known.add(entry["key"])
