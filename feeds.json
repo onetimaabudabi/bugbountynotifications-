@@ -31,7 +31,8 @@
       "write-up",
       "walkthrough",
       "tutorial"
-    ]
+    ],
+    "language": "en"
   },
   {
     "name": "HackerOne News",
@@ -70,7 +71,8 @@
       "write-up",
       "walkthrough",
       "tutorial"
-    ]
+    ],
+    "language": "en"
   },
   {
     "name": "Bugcrowd News",
@@ -109,7 +111,8 @@
       "write-up",
       "walkthrough",
       "tutorial"
-    ]
+    ],
+    "language": "en"
   },
   {
     "name": "YesWeHack News",
@@ -148,6 +151,57 @@
       "write-up",
       "walkthrough",
       "tutorial"
+    ],
+    "language": "en"
+  },
+  {
+    "name": "BI.ZONE editorial",
+    "news_page": "https://habr.com/ru/companies/bizone/articles/",
+    "article_prefixes": [
+      "/ru/companies/bizone/articles/"
+    ],
+    "publication_time_tag": true,
+    "language": "ru",
+    "required_topics": [
+      "bug bounty",
+      "багбаунти",
+      "баг-баунти",
+      "баг баунти",
+      "раскрытие уязвимостей"
+    ],
+    "excluded": [
+      "эксплойт",
+      "эксплуатация",
+      "cve-",
+      "write-up",
+      "взлом",
+      "как взломать",
+      "пошагов"
+    ]
+  },
+  {
+    "name": "Positive Technologies editorial",
+    "news_page": "https://habr.com/ru/companies/pt/articles/",
+    "article_prefixes": [
+      "/ru/companies/pt/articles/"
+    ],
+    "publication_time_tag": true,
+    "language": "ru",
+    "required_topics": [
+      "bug bounty",
+      "багбаунти",
+      "баг-баунти",
+      "баг баунти",
+      "раскрытие уязвимостей"
+    ],
+    "excluded": [
+      "эксплойт",
+      "эксплуатация",
+      "cve-",
+      "write-up",
+      "взлом",
+      "как взломать",
+      "пошагов"
     ]
   }
 ]
