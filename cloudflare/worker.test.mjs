@@ -6,7 +6,7 @@ const source={name:"Demo",keywords:["announc","launch"],required_topics:["bug bo
 const item=(id,title)=>({id,title,link:"https://example.org/news/"+id});
 const fakeKV=()=>{
   const map=new Map();
-  return {get:async k=>map.has(k)?JSON.parse(map.get(k)):null,put:async(k,v)=>map.set(k,v)};
+  return {get:async(k,type)=>map.has(k)?(type==="json"?JSON.parse(map.get(k)):map.get(k)):null,put:async(k,v)=>map.set(k,v)};
 };
 test("RSS and Atom parsing",()=>{
   assert.equal(parseRSS('<rss><channel><item><title>Hello &amp; welcome</title><link>https://example.org/news/a/</link></item></channel></rss>')[0].id,"https://example.org/news/a");
@@ -70,4 +70,19 @@ test("matches only the configured private chat and user",()=>{
 test("unauthenticated webhook is rejected",async()=>{
   const env={TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32),TELEGRAM_CHAT_ID:"123",NEWS_STATE:fakeKV()};
   assert.equal((await worker.fetch(new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",body:"{}"}),env)).status,404);
+});
+
+test("setup-only event registers Telegram without checking news sources",async(t)=>{
+  const calls=[];
+  t.mock.method(globalThis,"fetch",async(url,params)=>{
+    calls.push({url,params:JSON.parse(params.body)});
+    return new Response(JSON.stringify({ok:true,result:true}),{status:200});
+  });
+  const env={TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32),TELEGRAM_CHAT_ID:"123",TELEGRAM_BOT_TOKEN:"123:test",NEWS_STATE:fakeKV()};
+  await worker.scheduled({cron:"*/5 * * * *"},env);
+  assert.equal(calls.length,2);
+  assert.match(calls[0].url,/setWebhook$/);
+  assert.match(calls[1].url,/sendMessage$/);
+  await worker.scheduled({cron:"*/5 * * * *"},env);
+  assert.equal(calls.length,2);
 });
