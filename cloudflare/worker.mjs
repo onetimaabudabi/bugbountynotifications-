@@ -142,12 +142,42 @@ const PLATFORM = {
   "YesWeHack News": "YesWeHack"
 };
 const LABELS = Object.values(PLATFORM);
-const MAIN_MENU = [["📚 История","⚙️ Настройки"],["📊 Статус","ℹ️ Помощь"]];
+const MAIN_MENU = [["🔄 Обновить"],["📚 История","⚙️ Настройки"],["📊 Статус","ℹ️ Помощь"]];
 function settingsMenu(prefs) {
   const button=label=>(prefs[label] ? "🔕 " : "🔔 ")+label;
   return [[button("Intigriti"),button("HackerOne")],[button("Bugcrowd"),button("YesWeHack")],["🔙 Меню"]];
 }
 const PREFS_KEY = "menu:prefs:v1";
+const REFRESH_REQUEST = "menu:refresh-request:v1";
+const LAST_CHECK_START = "news:last-check-start:v1";
+export const REFRESH_GAP = 30 * 60 * 1000;
+
+export async function requestRefresh(kv, now=Date.now()) {
+  const pending=await kv.get(REFRESH_REQUEST,"json");
+  if (Number.isFinite(pending) && now-pending < REFRESH_GAP)
+    return "⏳ Запрос уже поставлен в очередь. Дождись отчёта.";
+  const last=await kv.get(LAST_CHECK_START,"json");
+  if (Number.isFinite(last) && now-last < REFRESH_GAP) {
+    const wait=Math.max(1,Math.ceil((REFRESH_GAP-(now-last))/60000));
+    return "⏳ Недавно уже была проверка. Повтори через "+wait+" мин. Последние данные доступны в разделе «История».";
+  }
+  await kv.put(REFRESH_REQUEST,JSON.stringify(now),{expirationTtl:3600});
+  return "🔄 Запрос принят. Публичные новостные источники будут проверены при ближайшем запуске служебной задачи (обычно в течение 5 минут). Затем пришлю результат.";
+}
+
+export async function claimRefresh(kv,setupOnly,now=Date.now()) {
+  const pending=await kv.get(REFRESH_REQUEST,"json");
+  const manual=Number.isFinite(pending) && now-pending < REFRESH_GAP;
+  if (setupOnly && !manual) return {run:false,manual:false};
+  const last=await kv.get(LAST_CHECK_START,"json");
+  if (Number.isFinite(last) && now-last < REFRESH_GAP) {
+    if (manual) await kv.delete(REFRESH_REQUEST);
+    return {run:false,manual};
+  }
+  await kv.put(LAST_CHECK_START,JSON.stringify(now));
+  if (manual) await kv.delete(REFRESH_REQUEST);
+  return {run:true,manual};
+}
 
 export async function preferences(kv) {
   const saved = await kv.get(PREFS_KEY,"json");
@@ -194,6 +224,7 @@ async function statusText(kv) {
 export async function command(kv,raw) {
   const text=raw.trim();
   const cmd=text.split(/\s+/)[0].split("@")[0].toLowerCase();
+  if (text==="🔄 Обновить" || cmd==="/refresh") return {text:await requestRefresh(kv),keyboard:MAIN_MENU};
   if (text==="⚙️ Настройки" || cmd==="/settings") {
     const prefs=await preferences(kv);
     return {text:renderSettings(prefs),keyboard:settingsMenu(prefs)};
@@ -213,7 +244,7 @@ export async function command(kv,raw) {
     return {text:await historyText(kv,platform),keyboard:MAIN_MENU};
   }
   if (text==="📊 Статус" || cmd==="/status") return {text:await statusText(kv),keyboard:MAIN_MENU};
-  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /history — архив; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
   return {text:"👋 Бот публичных новостей. Выбери раздел меню.",keyboard:MAIN_MENU};
 }
 
@@ -304,8 +335,13 @@ export default {
     }
     let failed = false;
     try { await registerWebhook(env); } catch { console.warn("Telegram menu setup failed"); }
-    // Frequent setup-only event never accesses public news sources.
-    if (_event.cron === SETUP_CRON) return;
+    // The setup event reads news only for an explicitly queued owner request.
+    const job=await claimRefresh(env.NEWS_STATE,_event.cron===SETUP_CRON);
+    if (!job.run) {
+      if(job.manual) await sendMessage(env,"ℹ️ Новости уже проверялись недавно. Смотри «История» и «Статус».",MAIN_MENU);
+      return;
+    }
+    const report=[];
     const prefs=await preferences(env.NEWS_STATE);
     for (const source of sources) {
       try {
@@ -315,10 +351,13 @@ export default {
           return entries;
         },text=>sendMessage(env,text),prefs[PLATFORM[source.name]]);
         console.log(source.name + ": " + count + " new messages");
+        report.push("✅ "+PLATFORM[source.name]+": проверено; уведомлений "+count);
       } catch {
         failed = true; console.warn(source.name + ": source or delivery error");
+        report.push("⚠️ "+PLATFORM[source.name]+": ошибка источника или доставки");
       }
     }
+    if (job.manual) await sendMessage(env,"🔄 Проверка публичных новостей завершена\n\n"+report.join("\n")+"\n\nСохранённые статьи доступны в «История».",MAIN_MENU);
     if (failed) throw new Error("One or more sources failed; see source log");
   },
   fetch(request,env) { return webhook(request,env); }
