@@ -283,3 +283,43 @@ test("start repairs webhook subscription to callback queries",async(t)=>{
   assert.deepEqual(calls[0].params.allowed_updates,["message","callback_query"]);
   assert.match(calls[1].params.text,/Кнопки обновлены/);
 });
+
+import {digestText,DIGEST_CRON} from "./worker.mjs";
+test("Russian archive search is a language filter, not an external query",async()=>{
+  const kv=fakeKV();
+  await recordHistory(kv,{name:"BI.ZONE editorial"},[item("ru","Conference news RU")]);
+  await recordHistory(kv,{name:"HackerOne News"},[item("en","Conference news EN")]);
+  const russian=await command(kv,"/searchru conference");
+  assert.match(russian.text,/Conference news RU/);
+  assert.doesNotMatch(russian.text,/Conference news EN/);
+  assert.match((await command(kv,"/search conference")).text,/Conference news EN/);
+});
+test("digest counts only publication dates within last 24 hours",async()=>{
+  const kv=fakeKV(), now=Date.parse("2026-12-29T13:00:00Z");
+  await recordHistory(kv,{name:"BI.ZONE editorial"},[{...item("a","News"),published:"2026-12-29T10:00:00Z"},item("b","Undated")]);
+  await recordHistory(kv,{name:"HackerOne News"},[{...item("c","Yesterday"),published:"2026-12-28T10:00:00Z"}]);
+  const text=await digestText(kv,now);
+  assert.match(text,/Всего с указанной датой публикации: 1/);
+  assert.match(text,/Русскоязычные: 1/);
+  assert.match(text,/Другие языки: 0/);
+});
+test("scheduled digest only sends Telegram summary and does not fetch sources",async(t)=>{
+  const kv=fakeKV(),calls=[];
+  const env={TELEGRAM_CHAT_ID:"123",TELEGRAM_BOT_TOKEN:"123:test",NEWS_STATE:kv};
+  t.mock.method(globalThis,"fetch",async(url,params)=>{
+    calls.push({url,params:JSON.parse(params.body)});
+    return new Response(JSON.stringify({ok:true,result:true}),{status:200});
+  });
+  const event={cron:DIGEST_CRON,scheduledTime:Date.parse("2026-12-29T06:00:00Z")};
+  await worker.scheduled(event,env);
+  await worker.scheduled(event,env);
+  assert.equal(calls.length,1);
+  assert.match(calls[0].url,/sendMessage$/);
+  assert.match(calls[0].params.text,/Сводка сохранённых публичных новостей/);
+});
+test("new editorial sources are clearly labeled and enabled in settings",async()=>{
+  const prefs=await preferences(fakeKV());
+  assert.equal(prefs.Kaspersky,true);
+  assert.equal(prefs["Инфосистемы Джет"],true);
+  assert.equal(prefs.Selectel,true);
+});
