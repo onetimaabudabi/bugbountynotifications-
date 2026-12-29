@@ -185,10 +185,10 @@ async function telegram(env, method, params) {
   } catch { throw new Error("Telegram API request failed"); }
 }
 
-async function sendMessage(env, text, keyboard) {
+async function sendMessage(env, text, keyboard, inlineKeyboard) {
   return telegram(env,"sendMessage",{
     chat_id:env.TELEGRAM_CHAT_ID,text,link_preview_options:{is_disabled:true},
-    ...(keyboard ? {reply_markup:{keyboard,resize_keyboard:true}} : {})
+    ...(inlineKeyboard ? {reply_markup:{inline_keyboard:inlineKeyboard}} : keyboard ? {reply_markup:{keyboard,resize_keyboard:true}} : {})
   });
 }
 
@@ -201,7 +201,7 @@ const PLATFORM = {
   "Positive Technologies editorial": "Positive Technologies"
 };
 const LABELS = Object.values(PLATFORM);
-const MAIN_MENU = [["🔄 Обновить"],["📚 История","⭐ Избранное"],["🔎 Поиск","🌐 Перевод"],["⚙️ Настройки","📊 Статус"],["ℹ️ Помощь"]];
+const MAIN_MENU = [["🔄 Обновить"],["📚 История","⭐ Избранное"],["🕓 На проверке","✅ Подтверждённые"],["🔎 Поиск","🌐 Перевод"],["⚙️ Настройки","📊 Статус"],["ℹ️ Помощь"]];
 function settingsMenu(prefs) {
   const button=label=>(prefs[label] ? "🔕 " : "🔔 ")+label;
   const rows=[]; for (let i=0;i<LABELS.length;i+=2) rows.push(LABELS.slice(i,i+2).map(button));
@@ -290,7 +290,7 @@ async function favorites(kv) {
 }
 
 async function findArticle(kv,ref) {
-  const list=[...await favorites(kv),...await archiveItems(kv)];
+  const list=[...await favorites(kv),...(await reviewState(kv)).approved,...await archiveItems(kv)];
   for(const item of list) if((item.ref || await articleRef(item))===ref) return {...item,ref};
   return null;
 }
@@ -332,6 +332,53 @@ async function favoritesText(kv,page=1) {
   page=Math.min(Math.max(1,page),pages);
   return "⭐ Избранное: "+saved.length+" · страница "+page+"/"+pages+"\n\n"+(saved.length?await renderArticles(saved.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE),saved):"Пока пусто. Открой историю и нажми команду /save_ рядом с публикацией.")+
     (pages>1?"\n\nДругие страницы: /favorites "+(page<pages?page+1:1):"");
+}
+
+const REVIEW_KEY="menu:editorial-review:v1";
+const REVIEW_APPROVED_LIMIT=100;
+const REVIEW_REJECTED_LIMIT=2000;
+
+async function reviewState(kv) {
+  const state=await kv.get(REVIEW_KEY,"json");
+  return {approved:Array.isArray(state?.approved)?state.approved:[],rejected:Array.isArray(state?.rejected)?state.rejected:[]};
+}
+
+async function reviewQueue(kv,state) {
+  const reviewed=new Set([...state.approved.map(item=>item.ref),...state.rejected]);
+  const items=filterHistory(await archiveItems(kv));
+  const tagged=await Promise.all(items.map(async item=>({...item,ref:await articleRef(item)})));
+  return tagged.filter(item=>!reviewed.has(item.ref));
+}
+
+async function reviewCard(kv,note="",savedState) {
+  const state=savedState || await reviewState(kv);
+  const items=await reviewQueue(kv,state), item=items[0];
+  const start=note?note+"\n\n":"";
+  if(!item) return {text:start+"🕓 На проверке: 0\nВсе доступные редакционные публикации просмотрены.",keyboard:MAIN_MENU};
+  return {text:start+"🕓 На проверке: "+items.length+"\n\n"+item.source+" · "+item.title+"\nДата публикации: "+publicationLabel(item.published)+"\n"+item.link.slice(0,1000)+"\n\nПодтверждение сохраняет публикацию, а не проверяет достоверность её содержания.",inlineKeyboard:[[{text:"✅ Подтвердить",callback_data:"review:approve:"+item.ref},{text:"❌ Отклонить",callback_data:"review:reject:"+item.ref}]]};
+}
+
+async function approvedText(kv,page=1) {
+  const {approved}=await reviewState(kv);
+  const pages=Math.max(1,Math.ceil(approved.length/PAGE_SIZE));
+  page=Math.min(Math.max(1,page),pages);
+  return "✅ Подтверждённые публикации: "+approved.length+" · страница "+page+"/"+pages+"\n\n"+(approved.length?await renderArticles(approved.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE),await favorites(kv)):"Пока нет сохранённых решений. Открой «На проверке».")+(pages>1?"\n\nДругие страницы: /approved "+(page<pages?page+1:1):"");
+}
+
+export async function reviewDecision(kv,action,ref) {
+  if(!["approve","reject"].includes(action) || !/^[a-f0-9]{16}$/.test(ref)) return {text:"Недействительное действие.",keyboard:MAIN_MENU};
+  const state=await reviewState(kv);
+  if(state.approved.some(item=>item.ref===ref) || state.rejected.includes(ref)) return reviewCard(kv,"ℹ️ Решение по этой публикации уже сохранено.");
+  const item=(await reviewQueue(kv,state)).find(item=>item.ref===ref);
+  if(!item) return reviewCard(kv,"ℹ️ Публикация больше не доступна в архиве.");
+  if(action==="approve") {
+    if(state.approved.length>=REVIEW_APPROVED_LIMIT) return {text:"Достигнут лимит подтверждённых публикаций (100). Новая запись не сохранена.",keyboard:MAIN_MENU};
+    state.approved.unshift(item);
+  } else {
+    state.rejected=[ref,...state.rejected].slice(0,REVIEW_REJECTED_LIMIT);
+  }
+  await kv.put(REVIEW_KEY,JSON.stringify(state));
+  return reviewCard(kv,action==="approve"?"✅ Сохранено в «Подтверждённые».":"❌ Убрано из очереди проверки.",state);
 }
 
 async function translateTitle(kv,item,ai) {
@@ -381,6 +428,8 @@ export async function command(kv,raw,ai) {
     await kv.put(FAVORITES_KEY,JSON.stringify([item,...saved]));
     return {text:"⭐ Добавлено в избранное:\n"+item.title,keyboard:MAIN_MENU};
   }
+  if(text==="🕓 На проверке" || cmd==="/review") return reviewCard(kv);
+  if(text==="✅ Подтверждённые" || cmd==="/approved") return {text:await approvedText(kv,parseInt(text.split(/\s+/)[1],10)||1),keyboard:MAIN_MENU};
   if(text==="⭐ Избранное" || cmd==="/favorites") return {text:await favoritesText(kv,parseInt(text.split(/\s+/)[1],10)||1),keyboard:MAIN_MENU};
   if(text==="🌐 Перевод" || cmd==="/translate") return {text:"🌐 Открой «История», «Поиск» или «Избранное» и нажми /translate_ рядом с английской публикацией. Переводится только заголовок.",keyboard:MAIN_MENU};
   if(text==="🔎 Поиск" || cmd==="/search") {
@@ -410,7 +459,7 @@ export async function command(kv,raw,ai) {
     return {text:await historyText(kv,{platform,days,language}),keyboard:HISTORY_MENU};
   }
   if (text==="📊 Статус" || cmd==="/status") return {text:await statusText(kv),keyboard:MAIN_MENU};
-  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /favorites — избранное; /search слово — поиск по архиву; /translate — перевод заголовков; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /favorites — избранное; /review — очередь проверки новостей; /approved — подтверждённые публикации; /search слово — поиск по архиву; /translate — перевод заголовков; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
   if(text && !text.startsWith("/") && text!=="🔙 Меню") return {text:await searchText(kv,text),keyboard:MAIN_MENU};
   return {text:"👋 Бот публичных новостей. Выбери раздел меню.",keyboard:MAIN_MENU};
 }
@@ -430,10 +479,10 @@ async function registerWebhook(env) {
   const config=webhookConfig(env);
   if (!config) { console.warn("Telegram webhook URL or secret missing or invalid"); return; }
   const fingerprint=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(config.url+"|"+config.secret+"|"+env.TELEGRAM_BOT_TOKEN)))).map(n=>n.toString(16).padStart(2,"0")).join("");
-  if (await env.NEWS_STATE.get("menu:webhook:v1")===fingerprint) { console.log("Telegram menu already registered"); return; }
-  await telegram(env,"setWebhook",{url:config.url,secret_token:config.secret,allowed_updates:["message"],max_connections:1});
+  if (await env.NEWS_STATE.get("menu:webhook:v2")===fingerprint) { console.log("Telegram menu already registered"); return; }
+  await telegram(env,"setWebhook",{url:config.url,secret_token:config.secret,allowed_updates:["message","callback_query"],max_connections:1});
   await sendMessage(env,"✅ Интерактивное меню подключено. Нажми /start.",MAIN_MENU);
-  await env.NEWS_STATE.put("menu:webhook:v1",fingerprint);
+  await env.NEWS_STATE.put("menu:webhook:v2",fingerprint);
   console.log("Telegram menu connected");
 }
 
@@ -441,6 +490,12 @@ export function acceptsMessage(update,chatID) {
   const message=update?.message;
   return message?.chat?.type==="private" && String(message.chat.id)===String(chatID) &&
     String(message.from?.id)===String(chatID) && typeof message.text==="string";
+}
+
+export function acceptsReviewCallback(update,chatID) {
+  const query=update?.callback_query;
+  return query?.message?.chat?.type==="private" && String(query.message.chat.id)===String(chatID) &&
+    String(query.from?.id)===String(chatID) && typeof query.id==="string" && typeof query.data==="string" && /^review:(approve|reject):[a-f0-9]{16}$/.test(query.data);
 }
 
 async function webhook(request,env) {
@@ -454,13 +509,19 @@ async function webhook(request,env) {
     const raw=await request.text(); if(raw.length>65536) return new Response("Too large",{status:413});
     update=JSON.parse(raw);
   } catch { return new Response("Bad request",{status:400}); }
-  if (!acceptsMessage(update,env.TELEGRAM_CHAT_ID)) return new Response("OK");
+  const isReview=acceptsReviewCallback(update,env.TELEGRAM_CHAT_ID);
+  if (!isReview && !acceptsMessage(update,env.TELEGRAM_CHAT_ID)) return new Response("OK");
   // Telegram may retry deliveries. Keep a marker per recent update.
   const key="menu:update:"+String(update.update_id);
   if (await env.NEWS_STATE.get(key)) return new Response("OK");
   try {
-    const result=await command(env.NEWS_STATE,update.message.text,env.AI);
-    await sendMessage(env,result.text,result.keyboard);
+    let result;
+    if(isReview) {
+      const [,action,ref]=update.callback_query.data.split(":");
+      result=await reviewDecision(env.NEWS_STATE,action,ref);
+      await telegram(env,"answerCallbackQuery",{callback_query_id:update.callback_query.id});
+    } else result=await command(env.NEWS_STATE,update.message.text,env.AI);
+    await sendMessage(env,result.text,result.keyboard,result.inlineKeyboard);
     await env.NEWS_STATE.put(key,"1",{expirationTtl:86400});
     return new Response("OK");
   } catch {
