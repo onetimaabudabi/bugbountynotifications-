@@ -4,6 +4,7 @@ const MAX_BYTES = 2_000_000;
 const LIMIT = 2000;
 const TIMEOUT = 15_000;
 export const SETUP_CRON = "*/5 * * * *";
+export const DIGEST_CRON = "0 6,13 * * *";
 
 function publicLink(value, base) {
   try {
@@ -198,7 +199,10 @@ const PLATFORM = {
   "Bugcrowd News": "Bugcrowd",
   "YesWeHack News": "YesWeHack",
   "BI.ZONE editorial": "BI.ZONE",
-  "Positive Technologies editorial": "Positive Technologies"
+  "Positive Technologies editorial": "Positive Technologies",
+  "Kaspersky editorial": "Kaspersky",
+  "Jet editorial": "Инфосистемы Джет",
+  "Selectel editorial": "Selectel"
 };
 const LABELS = Object.values(PLATFORM);
 const MAIN_MENU = [["🔄 Обновить"],["📚 История","⭐ Избранное"],["🕓 На проверке","✅ Подтверждённые"],["🔎 Поиск","🌐 Перевод"],["⚙️ Настройки","📊 Статус"],["ℹ️ Помощь"]];
@@ -315,15 +319,15 @@ async function historyText(kv,{platform,days,language}={}) {
 
 function normalizeSearch(value) { return value.normalize("NFKC").toLocaleLowerCase("ru").replaceAll("ё","е"); }
 
-async function searchText(kv,query,page=1) {
+async function searchText(kv,query,page=1,language) {
   const terms=normalizeSearch(query.trim().slice(0,120)).split(/\s+/).filter(Boolean);
-  if(!terms.length) return "🔎 Поиск по сохранённым новостям. Введи слово или фразу, например /search конференция. Поиск только в локальном архиве.";
-  const found=filterHistory(await archiveItems(kv)).filter(item=>terms.every(term=>normalizeSearch(item.title+" "+item.source).includes(term)));
+  if(!terms.length) return "🔎 Поиск по сохранённым новостям. Введи слово или фразу, например /search конференция. Для русскоязычных публикаций: /searchru конференция. Поиск только в локальном архиве.";
+  const found=filterHistory(await archiveItems(kv,{language})).filter(item=>terms.every(term=>normalizeSearch(item.title+" "+item.source).includes(term)));
   const pages=Math.max(1,Math.ceil(found.length/PAGE_SIZE));
   page=Math.min(Math.max(1,page),pages);
   const list=found.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE);
-  return "🔎 Результаты поиска: "+found.length+" · страница "+page+"/"+pages+"\n\n"+(list.length?await renderArticles(list,await favorites(kv)):"Ничего не найдено в сохранённых публикациях.")+
-    (pages>1?"\n\nДругие страницы: /search "+query.slice(0,120)+" | "+(page<pages?page+1:1):"");
+  return "🔎 Результаты поиска: "+found.length+(language==="ru"?" · русскоязычные":"")+" · страница "+page+"/"+pages+"\n\n"+(list.length?await renderArticles(list,await favorites(kv)):"Ничего не найдено в сохранённых публикациях.")+
+    (pages>1?"\n\nДругие страницы: "+(language==="ru"?"/searchru ":"/search ")+query.slice(0,120)+" | "+(page<pages?page+1:1):"");
 }
 
 async function favoritesText(kv,page=1) {
@@ -407,7 +411,7 @@ async function statusText(kv) {
     const row=await kv.get("archive:"+source.name,"json"), label=PLATFORM[source.name];
     return (prefs[label]?"🔔 ":"⏸ ")+label+": "+(row?.checked?row.checked.slice(0,16).replace("T"," ")+" UTC":"проверка ещё не подтверждена");
   }));
-  return "📊 Последняя успешная проверка каждого источника\n\n"+rows.join("\n")+"\n\nРасписание: каждый час.";
+  return "📊 Последняя успешная проверка каждого источника\n\n"+rows.join("\n")+"\n\nПроверка новостей: каждый час. Сводка архива: 11:00 и 18:00 (Екатеринбург).";
 }
 
 export async function command(kv,raw,ai) {
@@ -435,10 +439,10 @@ export async function command(kv,raw,ai) {
   if(text==="✅ Подтверждённые" || cmd==="/approved") return {text:await approvedText(kv,parseInt(text.split(/\s+/)[1],10)||1),keyboard:MAIN_MENU};
   if(text==="⭐ Избранное" || cmd==="/favorites") return {text:await favoritesText(kv,parseInt(text.split(/\s+/)[1],10)||1),keyboard:MAIN_MENU};
   if(text==="🌐 Перевод" || cmd==="/translate") return {text:"🌐 Открой «История», «Поиск» или «Избранное» и нажми /translate_ рядом с английской публикацией. Переводится только заголовок.",keyboard:MAIN_MENU};
-  if(text==="🔎 Поиск" || cmd==="/search") {
-    const value=cmd==="/search"?text.replace(/^\S+\s*/,""):"";
+  if(text==="🔎 Поиск" || cmd==="/search" || cmd==="/searchru") {
+    const value=["/search","/searchru"].includes(cmd)?text.replace(/^\S+\s*/,""):"";
     const parts=value.match(/^(.*?)\s*\|\s*(\d+)$/);
-    return {text:await searchText(kv,parts?parts[1]:value,parts?Number(parts[2]):1),keyboard:MAIN_MENU};
+    return {text:await searchText(kv,parts?parts[1]:value,parts?Number(parts[2]):1,cmd==="/searchru"?"ru":undefined),keyboard:MAIN_MENU};
   }
   if (text==="🔄 Обновить" || cmd==="/refresh") return {text:await requestRefresh(kv),keyboard:MAIN_MENU};
   if (text==="⚙️ Настройки" || cmd==="/settings") {
@@ -462,7 +466,7 @@ export async function command(kv,raw,ai) {
     return {text:await historyText(kv,{platform,days,language}),keyboard:HISTORY_MENU};
   }
   if (text==="📊 Статус" || cmd==="/status") return {text:await statusText(kv),keyboard:MAIN_MENU};
-  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /favorites — избранное; /review — очередь проверки новостей; /approved — подтверждённые публикации; /search слово — поиск по архиву; /translate — перевод заголовков; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
+  if (text==="ℹ️ Помощь" || cmd==="/help") return {text:"Меню публичных новостей: /refresh — запросить обновление; /history — архив; /history5 и /history10 — фильтр по дате публикации; /historyru — русскоязычные новости; /favorites — избранное; /review — очередь проверки новостей; /approved — подтверждённые публикации; /search слово — поиск по архиву; /searchru слово — поиск только по русскоязычным новостям; /translate — перевод заголовков; /settings — уведомления; /status — время последней проверки; /start — меню. История ограничена доступными публикациями.",keyboard:MAIN_MENU};
   if(text && !text.startsWith("/") && text!=="🔙 Меню") return {text:await searchText(kv,text),keyboard:MAIN_MENU};
   return {text:"👋 Бот публичных новостей. Выбери раздел меню.",keyboard:MAIN_MENU};
 }
@@ -558,7 +562,7 @@ export async function processSource(source, kv, read, notify, enabled=true) {
     for (const item of [...entries].reverse()) {
       if (known.has(item.id)) continue;
       if (enabled && matches(item.title,source)) {
-        await notify("📰 " + source.name + "\n" + item.title.slice(0,700) + "\nДата публикации: " + publicationLabel(item.published) + "\n" + item.link.slice(0,2000) + "\n\nПубличная новость. Проверь условия программы в официальном источнике.");
+        await notify("📰 " + source.name + "\n" + item.title.slice(0,700) + "\nДата публикации: " + publicationLabel(item.published) + "\n" + item.link.slice(0,2000) + "\n\nПубличная редакционная новость. Подробности — в оригинальной публикации.");
         count++;
       }
       known.add(item.id); changed = true;
@@ -569,11 +573,29 @@ export async function processSource(source, kv, read, notify, enabled=true) {
   return count;
 }
 
+export async function digestText(kv,now=Date.now()) {
+  const all=await archiveItems(kv);
+  const recent=filterHistory(all,1,now);
+  const russian=recent.filter(item=>item.language==="ru").length;
+  const counts=LABELS.map(label=>"• "+label+": "+recent.filter(item=>item.source===label).length);
+  return "📰 Сводка сохранённых публичных новостей за 24 часа\n\nВсего с указанной датой публикации: "+recent.length+"\nРусскоязычные: "+russian+"\nДругие языки: "+(recent.length-russian)+"\n\n"+counts.join("\n")+"\n\nОткрыть архив: /history\nРусскоязычные: /historyru\nОчередь просмотра: /review\n\nСводка основана только на сохранённом архиве; публикации без даты не учитываются.";
+}
+
+export async function sendDigest(env,scheduledTime) {
+  const now=Number.isFinite(scheduledTime)?scheduledTime:Date.now();
+  const slot=new Date(now).toISOString().slice(0,13);
+  const key="menu:editorial-digest:"+slot;
+  if(await env.NEWS_STATE.get(key)) return;
+  await sendMessage(env,await digestText(env.NEWS_STATE,now),MAIN_MENU);
+  await env.NEWS_STATE.put(key,"1",{expirationTtl:172800});
+}
+
 export default {
   async scheduled(_event, env) {
     if (!env.NEWS_STATE || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
       console.warn("Configure NEWS_STATE and Telegram secrets before starting"); return;
     }
+    if(_event.cron===DIGEST_CRON) { await sendDigest(env,_event.scheduledTime); return; }
     let failed = false;
     try { await registerWebhook(env); } catch { console.warn("Telegram menu setup failed"); }
     // The setup event reads news only for an explicitly queued owner request.
