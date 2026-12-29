@@ -277,7 +277,9 @@ export async function recordHistory(kv,source,entries,now=new Date().toISOString
     if(PLATFORM[source.name]) entry.ref=await articleRef({...entry,source:PLATFORM[source.name]});
     fresh.push(entry); known.set(item.id,entry);
   }
-  await kv.put(key,JSON.stringify({checked:now,items:[...fresh,...(previous.items || [])].slice(0,24)}));
+  const items=[...fresh,...(previous.items || [])].slice(0,24);
+  await kv.put(key,JSON.stringify({checked:now,items}));
+  return {newSaved:Math.min(fresh.length,items.length),total:items.length,items};
 }
 
 function renderSettings(prefs) {
@@ -295,9 +297,9 @@ async function articleRef(item) {
   return Array.from(new Uint8Array(bytes).slice(0,8),n=>n.toString(16).padStart(2,"0")).join("");
 }
 
-async function archiveItems(kv, {platform,language}={}) {
+async function archiveItems(kv, {platform,language,overrides}={}) {
   const selected=sources.filter(source=>(!platform || PLATFORM[source.name]===platform) && (!language || source.language===language));
-  const archives=await Promise.all(selected.map(async source=>({source,archive:await kv.get("archive:"+source.name,"json")})));
+  const archives=await Promise.all(selected.map(async source=>({source,archive:overrides?.has(source.name)?{items:overrides.get(source.name)}:await kv.get("archive:"+source.name,"json")})));
   return archives.flatMap(({source,archive})=>(archive?.items || []).map(item=>({...item,source:PLATFORM[source.name],language:source.language})));
 }
 
@@ -330,7 +332,9 @@ async function historyText(kv,{platform,days,language}={}) {
     "\n\nАрхив публичных новостей. Даты обнаружения не подменяют даты публикации.";
 }
 
-function normalizeSearch(value) { return value.normalize("NFKC").toLocaleLowerCase("ru").replaceAll("ё","е"); }
+function normalizeSearch(value) {
+  return value.normalize("NFKC").toLocaleLowerCase("ru").replaceAll("ё","е").replace(/(?:\bbug[\s_\-–—]*bounty\b|баг[\s_\-–—]*баунти)/gu,"bugbounty");
+}
 
 async function searchText(kv,query,page=1,language) {
   const terms=normalizeSearch(query.trim().slice(0,120)).split(/\s+/).filter(Boolean);
@@ -360,9 +364,9 @@ async function reviewState(kv) {
   return {approved:Array.isArray(state?.approved)?state.approved:[],rejected:Array.isArray(state?.rejected)?state.rejected:[]};
 }
 
-async function reviewQueue(kv,state) {
+async function reviewQueue(kv,state,archive) {
   const reviewed=new Set([...state.approved.map(item=>item.ref),...state.rejected]);
-  const items=filterHistory(await archiveItems(kv));
+  const items=filterHistory(archive || await archiveItems(kv));
   const tagged=await Promise.all(items.map(async item=>({...item,ref:item.ref || await articleRef(item)})));
   return tagged.filter(item=>!reviewed.has(item.ref));
 }
@@ -611,6 +615,17 @@ export function sourcesForCheck(now=Date.now()) {
   return sources.filter(source=>!Number.isInteger(source.rotation_group) || source.rotation_group===group);
 }
 
+export async function refreshReport(kv,rows,newSaved,sent,snapshots) {
+  const all=await archiveItems(kv,{overrides:snapshots});
+  const pending=await reviewQueue(kv,await reviewState(kv),all);
+  return "🔄 Проверка публичных новостей завершена\n\n"+rows.join("\n")+
+    "\n\n🗂 Новых записей в архиве за эту проверку: "+newSaved+
+    "\n🔔 Отправлено уведомлений: "+sent+
+    "\n📚 Всего записей в архиве: "+all.length+
+    "\n🕓 На проверке (весь архив): "+pending.length+
+    "\n\nНоль уведомлений не означает пустой архив. Очередь может содержать статьи, сохранённые раньше и не рассмотренные тобой. /review — просмотр; /history5 и /history10 — фильтр по фактической дате публикации. Дополнительные блоги проверяются по очереди.";
+}
+
 export default {
   async scheduled(_event, env) {
     if (!env.NEWS_STATE || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
@@ -625,24 +640,28 @@ export default {
       if(job.manual) await sendMessage(env,"ℹ️ Новости уже проверялись недавно. Смотри «История» и «Статус».",MAIN_MENU);
       return;
     }
-    const report=[];
+    const report=[], snapshots=new Map();
+    let newSaved=0,sent=0;
     const prefs=await preferences(env.NEWS_STATE);
     const selected=sourcesForCheck(Number.isFinite(_event.scheduledTime)?_event.scheduledTime:Date.now());
     for (const source of selected) {
+      let stats,delivered=0;
       try {
-        const count = await processSource(source,env.NEWS_STATE,async current=>{
+        await processSource(source,env.NEWS_STATE,async current=>{
           const entries=await readSource(current);
-          await recordHistory(env.NEWS_STATE,current,entries);
+          stats=await recordHistory(env.NEWS_STATE,current,entries);
+          newSaved+=stats.newSaved;
+          if(job.manual) snapshots.set(current.name,stats.items);
           return entries;
-        },text=>sendMessage(env,text),prefs[PLATFORM[source.name]]);
-        console.log(source.name + ": " + count + " new messages");
-        report.push("✅ "+PLATFORM[source.name]+": проверено; уведомлений "+count);
+        },async text=>{await sendMessage(env,text); delivered++; sent++;},prefs[PLATFORM[source.name]]);
+        console.log(source.name + ": " + delivered + " new messages");
+        report.push("✅ "+PLATFORM[source.name]+": новых в архиве "+stats.newSaved+"; уведомлений "+delivered);
       } catch {
         failed = true; console.warn(source.name + ": source or delivery error");
-        report.push("⚠️ "+PLATFORM[source.name]+": ошибка источника или доставки");
+        report.push("⚠️ "+PLATFORM[source.name]+": ошибка источника или доставки"+(stats?"; новых в архиве "+stats.newSaved+"; уведомлений "+delivered:""));
       }
     }
-    if (job.manual) await sendMessage(env,"🔄 Проверка публичных новостей завершена\n\n"+report.join("\n")+"\n\nСохранённые статьи доступны в «История». Дополнительные блоги проверяются по очереди.",MAIN_MENU);
+    if (job.manual) await sendMessage(env,await refreshReport(env.NEWS_STATE,report,newSaved,sent,snapshots),MAIN_MENU);
     if (failed) throw new Error("One or more sources failed; see source log");
   },
   fetch(request,env) { return webhook(request,env); }
