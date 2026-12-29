@@ -42,8 +42,17 @@ python3 -m unittest discover -s tests -v
 
 ## Cloudflare Workers (альтернативный запуск)
 
-Вариант для Cloudflare находится в `cloudflare/worker.mjs`, конфигурация — `wrangler.jsonc`. Подключи репозиторий в Workers & Pages → Create application → GitHub. Имя Worker: `bugbountynotifications`; ветка main, корневая папка репозитория, Build command пустой, Deploy command `npx wrangler deploy`. Preview builds выключи. Запуск плановый, публичный HTTP-интерфейс отключён.
+Вариант для Cloudflare находится в `cloudflare/worker.mjs`, конфигурация — `wrangler.jsonc`. Подключи репозиторий в Workers & Pages → Create application → GitHub. Имя Worker: `bugbountynotifications`; ветка main, корневая папка репозитория, Build command пустой, Deploy command `npx wrangler deploy`. Preview builds выключи. Запуск плановый; маршрут workers.dev включён только для защищённого Telegram webhook, остальные запросы отклоняются.
 
 Wrangler поддерживает автоматическое создание KV `NEWS_STATE` (если есть права). После успешного деплоя добавь в Settings → Variables and Secrets два секрета типа Secret: `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID`. Значения не должны попадать в GitHub или журналы. Расписание — раз в час. Первая успешная проверка каждого источника запоминает текущие статьи без отправки старых новостей. Наличие источников и доступность Telegram в Cloudflare ещё необходимо проверить по логам. После успешной проверки отключи плановый workflow GitHub Actions, если переходишь на Cloudflare, чтобы не получать двойные уведомления.
 
 Локальные JS-тесты: `node --test cloudflare/worker.test.mjs` (Node.js 22+). Они проверяют RSS/Atom, фильтрацию, кэш и повторную обработку после ошибки; HTMLRewriter и реальные вызовы Cloudflare не тестировались локально. Следи за лимитами бесплатного тарифа.
+
+### Интерактивное меню Telegram
+
+Для меню в личном чате в Cloudflare Worker → Settings → Variables and Secrets добавь ещё две переменные:
+
+- `TELEGRAM_WEBHOOK_URL` (Text) — полный HTTPS-адрес Worker с окончанием `/telegram`, например `https://bugbountynotifications.ваш-поддомен.workers.dev/telegram` (используй реальный адрес из Cloudflare, не этот пример).
+- `TELEGRAM_WEBHOOK_SECRET` (Secret) — независимо сгенерированная случайная строка из 32–128 букв латиницы, цифр, дефисов и подчёркиваний. Не публикуй её.
+
+Сохрани Deploy. На следующем плановом запуске Worker зарегистрирует webhook через Telegram Bot API и отправит подтверждение. Команды: /start — меню, /settings — уведомления каждой платформы, /history — последние сохранённые публичные анонсы (не полный архив всех программ), /status — время последней успешной проверки каждого источника. Доступ разрешён только личному чату, чей ID записан в TELEGRAM_CHAT_ID. История впервые заполнится доступными публикациями после успешной проверки. Локальные тесты не проверяют реальную доставку webhook или доступность новостных сайтов. После проверки Cloudflare отключи GitHub Actions, если не нужны двойные уведомления.
