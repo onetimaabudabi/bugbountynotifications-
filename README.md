@@ -39,3 +39,11 @@ python3 -m unittest discover -s tests -v
 ## Ограничения
 
 Не выполняет автоматических проверок уязвимостей, разведки целей и сканирования. Перед любым ручным тестированием самостоятельно проверь актуальные правила и разрешения программы.
+
+## Cloudflare Workers (альтернативный запуск)
+
+Вариант для Cloudflare находится в `cloudflare/worker.mjs`, конфигурация — `wrangler.jsonc`. Подключи репозиторий в Workers & Pages → Create application → GitHub. Имя Worker: `bugbountynotifications`; ветка main, корневая папка репозитория, Build command пустой, Deploy command `npx wrangler deploy`. Preview builds выключи. Запуск плановый, публичный HTTP-интерфейс отключён.
+
+Wrangler поддерживает автоматическое создание KV `NEWS_STATE` (если есть права). После успешного деплоя добавь в Settings → Variables and Secrets два секрета типа Secret: `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID`. Значения не должны попадать в GitHub или журналы. Расписание — раз в час. Первая успешная проверка каждого источника запоминает текущие статьи без отправки старых новостей. Наличие источников и доступность Telegram в Cloudflare ещё необходимо проверить по логам. После успешной проверки отключи плановый workflow GitHub Actions, если переходишь на Cloudflare, чтобы не получать двойные уведомления.
+
+Локальные JS-тесты: `node --test cloudflare/worker.test.mjs` (Node.js 22+). Они проверяют RSS/Atom, фильтрацию, кэш и повторную обработку после ошибки; HTMLRewriter и реальные вызовы Cloudflare не тестировались локально. Следи за лимитами бесплатного тарифа.
