@@ -2,7 +2,7 @@
   "name": "bugbountynotifications",
   "main": "cloudflare/worker.mjs",
   "compatibility_date": "2026-12-29",
-  "workers_dev": false,
+  "workers_dev": true,
   "preview_urls": false,
   "keep_vars": true,
   "observability": {"enabled": true},
