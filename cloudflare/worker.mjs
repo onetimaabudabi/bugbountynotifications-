@@ -3,6 +3,7 @@ import sources from "../feeds.json" with { type: "json" };
 const MAX_BYTES = 2_000_000;
 const LIMIT = 2000;
 const TIMEOUT = 15_000;
+export const SETUP_CRON = "*/5 * * * *";
 
 function publicLink(value, base) {
   try {
@@ -229,9 +230,9 @@ function webhookConfig(env) {
 
 async function registerWebhook(env) {
   const config=webhookConfig(env);
-  if (!config) return;
+  if (!config) { console.warn("Telegram webhook URL or secret missing or invalid"); return; }
   const fingerprint=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(config.url+"|"+config.secret+"|"+env.TELEGRAM_BOT_TOKEN)))).map(n=>n.toString(16).padStart(2,"0")).join("");
-  if (await env.NEWS_STATE.get("menu:webhook:v1")===fingerprint) return;
+  if (await env.NEWS_STATE.get("menu:webhook:v1")===fingerprint) { console.log("Telegram menu already registered"); return; }
   await telegram(env,"setWebhook",{url:config.url,secret_token:config.secret,allowed_updates:["message"],max_connections:1});
   await sendMessage(env,"✅ Интерактивное меню подключено. Нажми /start.",MAIN_MENU);
   await env.NEWS_STATE.put("menu:webhook:v1",fingerprint);
@@ -303,6 +304,8 @@ export default {
     }
     let failed = false;
     try { await registerWebhook(env); } catch { console.warn("Telegram menu setup failed"); }
+    // Frequent setup-only event never accesses public news sources.
+    if (_event.cron === SETUP_CRON) return;
     const prefs=await preferences(env.NEWS_STATE);
     for (const source of sources) {
       try {
