@@ -202,7 +202,18 @@ const PLATFORM = {
   "Positive Technologies editorial": "Positive Technologies",
   "Kaspersky editorial": "Kaspersky",
   "Jet editorial": "Инфосистемы Джет",
-  "Selectel editorial": "Selectel"
+  "Selectel editorial": "Selectel",
+  "UserGate editorial": "UserGate",
+  "InfoWatch editorial": "InfoWatch",
+  "Solar editorial": "Солар",
+  "K2Tech editorial": "К2Тех",
+  "Softline editorial": "Softline",
+  "MWS editorial": "MWS Cloud",
+  "Yandex editorial": "Яндекс",
+  "T1 editorial": "ИТ-холдинг Т1",
+  "Flant editorial": "Флант",
+  "Rostelecom editorial": "Ростелеком",
+  "Sber editorial": "Сбер"
 };
 const LABELS = Object.values(PLATFORM);
 const MAIN_MENU = [["🔄 Обновить"],["📚 История","⭐ Избранное"],["🕓 На проверке","✅ Подтверждённые"],["🔎 Поиск","🌐 Перевод"],["⚙️ Настройки","📊 Статус"],["ℹ️ Помощь"]];
@@ -259,9 +270,11 @@ export async function recordHistory(kv,source,entries,now=new Date().toISOString
     const old=known.get(item.id), published=publicationDate(item.published);
     if (old) {
       if (published) old.published=published;
+      if (!old.ref && PLATFORM[source.name]) old.ref=await articleRef({...old,source:PLATFORM[source.name]});
       continue;
     }
     const entry={id:item.id,title:item.title.slice(0,200),link:item.link,observed:now,published};
+    if(PLATFORM[source.name]) entry.ref=await articleRef({...entry,source:PLATFORM[source.name]});
     fresh.push(entry); known.set(item.id,entry);
   }
   await kv.put(key,JSON.stringify({checked:now,items:[...fresh,...(previous.items || [])].slice(0,24)}));
@@ -350,7 +363,7 @@ async function reviewState(kv) {
 async function reviewQueue(kv,state) {
   const reviewed=new Set([...state.approved.map(item=>item.ref),...state.rejected]);
   const items=filterHistory(await archiveItems(kv));
-  const tagged=await Promise.all(items.map(async item=>({...item,ref:await articleRef(item)})));
+  const tagged=await Promise.all(items.map(async item=>({...item,ref:item.ref || await articleRef(item)})));
   return tagged.filter(item=>!reviewed.has(item.ref));
 }
 
@@ -411,7 +424,7 @@ async function statusText(kv) {
     const row=await kv.get("archive:"+source.name,"json"), label=PLATFORM[source.name];
     return (prefs[label]?"🔔 ":"⏸ ")+label+": "+(row?.checked?row.checked.slice(0,16).replace("T"," ")+" UTC":"проверка ещё не подтверждена");
   }));
-  return "📊 Последняя успешная проверка каждого источника\n\n"+rows.join("\n")+"\n\nПроверка новостей: каждый час. Сводка архива: 11:00 и 18:00 (Екатеринбург).";
+  return "📊 Последняя успешная проверка каждого источника\n\n"+rows.join("\n")+"\n\nОсновные источники: каждый час. Дополнительные блоги: по очереди, раз в 3 часа. Сводка архива: 11:00 и 18:00 (Екатеринбург).";
 }
 
 export async function command(kv,raw,ai) {
@@ -590,6 +603,14 @@ export async function sendDigest(env,scheduledTime) {
   await env.NEWS_STATE.put(key,"1",{expirationTtl:172800});
 }
 
+// Rotate additional editorial pages to keep request volume bounded, without changing
+// the existing hourly sources or either archive digest slot.
+export function sourcesForCheck(now=Date.now()) {
+  const hour=new Date(now).getUTCHours();
+  const group=hour%3;
+  return sources.filter(source=>!Number.isInteger(source.rotation_group) || source.rotation_group===group);
+}
+
 export default {
   async scheduled(_event, env) {
     if (!env.NEWS_STATE || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
@@ -606,7 +627,8 @@ export default {
     }
     const report=[];
     const prefs=await preferences(env.NEWS_STATE);
-    for (const source of sources) {
+    const selected=sourcesForCheck(Number.isFinite(_event.scheduledTime)?_event.scheduledTime:Date.now());
+    for (const source of selected) {
       try {
         const count = await processSource(source,env.NEWS_STATE,async current=>{
           const entries=await readSource(current);
@@ -620,7 +642,7 @@ export default {
         report.push("⚠️ "+PLATFORM[source.name]+": ошибка источника или доставки");
       }
     }
-    if (job.manual) await sendMessage(env,"🔄 Проверка публичных новостей завершена\n\n"+report.join("\n")+"\n\nСохранённые статьи доступны в «История».",MAIN_MENU);
+    if (job.manual) await sendMessage(env,"🔄 Проверка публичных новостей завершена\n\n"+report.join("\n")+"\n\nСохранённые статьи доступны в «История». Дополнительные блоги проверяются по очереди.",MAIN_MENU);
     if (failed) throw new Error("One or more sources failed; see source log");
   },
   fetch(request,env) { return webhook(request,env); }
