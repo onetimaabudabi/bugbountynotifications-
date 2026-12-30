@@ -1,41 +1,20 @@
-name: Public news notifications
+name: Planner tests
 on:
-  schedule:
-    - cron: '17 * * * *'
+  push:
+    paths:
+      - 'cloudflare/**'
+      - 'wrangler.jsonc'
+      - '.github/workflows/news.yml'
   workflow_dispatch:
-    inputs:
-      test_message:
-        description: Send a Telegram connectivity test instead
-        type: boolean
-        default: false
 permissions:
   contents: read
-concurrency:
-  group: public-news-monitor
-  cancel-in-progress: false
 jobs:
-  news:
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
+      - uses: actions/setup-node@v4
         with:
-          path: state.json
-          key: news-state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: news-state-
-      - name: Check public news
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          if [ "${{ inputs.test_message == true }}" = "true" ]; then
-            python3 bot.py --test-message
-          else
-            python3 bot.py
-          fi
-      - uses: actions/cache/save@v4
-        if: always() && hashFiles('state.json') != ''
-        with:
-          path: state.json
-          key: news-state-${{ github.run_id }}-${{ github.run_attempt }}
+          node-version: '22'
+      - run: node --test cloudflare/worker.test.mjs
