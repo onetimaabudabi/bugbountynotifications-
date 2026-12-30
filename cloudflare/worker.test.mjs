@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker,{agenda,command,callback,localDate,weekDates,parseTask,sendDaily,acceptsMessage,acceptsCallback,splitText,DAILY_CRON,SETUP_CRON} from "./worker.mjs";
+import worker,{PlannerStorage,PlannerState,agenda,command,callback,localDate,weekDates,parseTask,sendDaily,acceptsMessage,acceptsCallback,splitText,DAILY_CRON,SETUP_CRON} from "./worker.mjs";
 const NOW=Date.parse("2026-12-30T04:00:00Z"), owner="123";
 function fakeKV(){const map=new Map();return {get:async(k,type)=>map.has(k)?type==="json"?JSON.parse(map.get(k).value):map.get(k).value:null,put:async(k,value,options={})=>map.set(k,{value,metadata:options.metadata}),delete:async k=>map.delete(k),list:async({prefix})=>({keys:[...map].filter(([k])=>k.startsWith(prefix)).map(([name,v])=>({name,metadata:v.metadata})),list_complete:true})};}
-const envFor=()=>({NEWS_STATE:fakeKV(),TELEGRAM_CHAT_ID:owner,TELEGRAM_BOT_TOKEN:"123:test",TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32)});
+function fakeStorage(){const map=new Map();return {get:async k=>map.get(k),put:async(k,v)=>map.set(k,v),delete:async keys=>{for(const k of Array.isArray(keys)?keys:[keys])map.delete(k);},list:async({prefix})=>new Map([...map].filter(([k])=>k.startsWith(prefix)))};}
+const envFor=()=>{const env={NEWS_STATE:fakeKV(),TELEGRAM_CHAT_ID:owner,TELEGRAM_BOT_TOKEN:"123:test",TELEGRAM_WEBHOOK_URL:"https://bugbountynotifications.demo.workers.dev/telegram",TELEGRAM_WEBHOOK_SECRET:"a".repeat(32)};const state=new PlannerState({storage:fakeStorage()},env);env.PLANNER_STATE={idFromName:name=>name,get:()=>state};return env;};
 const mockTelegram=(t,calls)=>t.mock.method(globalThis,"fetch",async(url,params)=>{calls.push({url,params:JSON.parse(params.body)});return new Response(JSON.stringify({ok:true,result:true}),{status:200});});
 test("calendar correctly uses Yekaterinburg midnight and 9am",()=>{assert.equal(localDate(Date.parse("2026-12-29T19:00:00Z")),"2026-12-30");assert.equal(localDate(Date.parse("2026-12-29T18:59:59Z")),"2026-12-29");assert.equal(DAILY_CRON,"0 4 * * *");});
 test("Monday-Sunday week includes past dates and year rollover",()=>{assert.deepEqual(weekDates("2026-12-30"),["2026-12-28","2026-12-29","2026-12-30","2026-12-31","2027-01-01","2027-01-02","2027-01-03"]);assert.equal(weekDates("2027-01-03")[0],"2026-12-28");assert.equal(weekDates("2027-01-04")[0],"2027-01-04");});
@@ -19,3 +20,46 @@ test("setup registers callback queries; old news cron does nothing",async t=>{co
 test("owner-only webhooks and inline callback handling",async t=>{const env=envFor(),calls=[];mockTelegram(t,calls);const update={update_id:1,callback_query:{id:"cb",from:{id:123},message:{chat:{id:123,type:"private"}},data:"pl:nav:add"}};assert.equal(acceptsCallback(update,owner),true);assert.equal(acceptsCallback({...update,callback_query:{...update.callback_query,from:{id:999}}},owner),false);const req=()=>new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",body:JSON.stringify(update),headers:{"X-Telegram-Bot-Api-Secret-Token":env.TELEGRAM_WEBHOOK_SECRET}});assert.equal((await worker.fetch(req(),env)).status,200);assert.equal((await worker.fetch(req(),env)).status,200);assert.equal(calls.length,2);assert.match(calls[0].url,/answerCallbackQuery$/);assert.ok(calls[1].params.reply_markup.inline_keyboard);assert.equal((await worker.fetch(new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",body:"{}"}),env)).status,404);});
 test("start removes persistent keyboard and provides inline menu",async t=>{const env=envFor(),calls=[];mockTelegram(t,calls);const update={update_id:2,message:{chat:{id:123,type:"private"},from:{id:123},text:"/start"}};assert.equal(acceptsMessage(update,owner),true);const req=()=>new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",body:JSON.stringify(update),headers:{"X-Telegram-Bot-Api-Secret-Token":env.TELEGRAM_WEBHOOK_SECRET}});assert.equal((await worker.fetch(req(),env)).status,200);assert.equal(calls.length,3);assert.equal(calls[1].params.reply_markup.remove_keyboard,true);assert.ok(calls[2].params.reply_markup.inline_keyboard);});
 test("large messages split below Telegram limit",()=>{const chunks=splitText(Array.from({length:100},()=>"a".repeat(250)).join("\n"));assert.ok(chunks.length>1);assert.ok(chunks.every(x=>x.length<=3800));});
+
+
+test("new task immediately visible with stale KV index even after object restart",async()=>{
+  const legacy=fakeKV(),storage=fakeStorage();
+  legacy.list=async()=>({keys:[],list_complete:true});
+  const kv=new PlannerStorage(storage,legacy);
+  await callback(kv,"pl:date:a:2027-01-03",NOW);
+  const added=await command(kv,"Почитать — https://example.com",NOW,101);
+  assert.match(added.text,/Добавлено: 1/);
+  const reloaded=new PlannerStorage(storage,legacy);
+  const view=await callback(reloaded,added.keyboard[0][0].callback_data,NOW);
+  assert.match(view.text,/Почитать — https:\/\/example.com/);
+  assert.doesNotMatch(view.text,/Дел пока нет/);
+});
+test("legacy tasks remain visible; edit and delete override legacy without deleting it",async()=>{
+  const legacy=fakeKV(),storage=fakeStorage();
+  await command(legacy,"03.01.2027 Старое дело",NOW,102);
+  const original=(await agenda(legacy,"2027-01-03"))[0];
+  const kv=new PlannerStorage(storage,legacy);
+  let card=await command(kv,"/day 03.01.2027",NOW);
+  assert.match(card.text,/Старое дело/);
+  await callback(kv,card.keyboard.flat().find(x=>x.callback_data.startsWith("pl:edit:")).callback_data,NOW);
+  await command(kv,"Новое название",NOW,103);
+  card=await command(kv,"/day 03.01.2027",NOW);
+  assert.match(card.text,/Новое название/);
+  assert.doesNotMatch(card.text,/Старое дело/);
+  await callback(kv,card.keyboard.flat().find(x=>x.callback_data.startsWith("pl:del:")).callback_data,NOW);
+  assert.equal((await agenda(new PlannerStorage(storage,legacy),"2027-01-03")).length,0);
+  assert.equal((await agenda(legacy,"2027-01-03"))[0].id,original.id);
+});
+test("webhook date selection, save and immediate view through Durable Object",async t=>{
+  const env=envFor(),calls=[];mockTelegram(t,calls);
+  env.NEWS_STATE.list=async()=>({keys:[],list_complete:true});
+  const send=async update=>worker.fetch(new Request(env.TELEGRAM_WEBHOOK_URL,{method:"POST",body:JSON.stringify(update),headers:{"X-Telegram-Bot-Api-Secret-Token":env.TELEGRAM_WEBHOOK_SECRET}}),env);
+  const cb=(id,data)=>({update_id:id,callback_query:{id:"cb"+id,from:{id:123},message:{chat:{id:123,type:"private"}},data}});
+  assert.equal((await send(cb(201,"pl:date:a:2027-01-03"))).status,200);
+  assert.equal((await send({update_id:202,message:{chat:{id:123,type:"private"},from:{id:123},text:"Прочитать книгу"}})).status,200);
+  assert.match(calls.at(-1).params.text,/Добавлено: 1/);
+  const view=calls.at(-1).params.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal((await send(cb(203,view))).status,200);
+  assert.match(calls.at(-1).params.text,/Прочитать книгу/);
+  assert.equal((await worker.fetch(new Request("https://bugbountynotifications.demo.workers.dev/cron",{method:"POST"}),env)).status,404);
+});

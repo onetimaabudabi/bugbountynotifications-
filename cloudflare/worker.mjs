@@ -1,4 +1,4 @@
-// Personal Telegram planner. All task data stays in the existing Cloudflare KV binding.
+// Personal Telegram planner. Durable storage is authoritative; old KV tasks remain readable.
 export const TIME_ZONE = "Asia/Yekaterinburg";
 export const DAILY_CRON = "0 4 * * *";
 export const SETUP_CRON = "*/5 * * * *";
@@ -260,11 +260,92 @@ export async function sendDaily(env,now=Date.now()) {
   await env.NEWS_STATE.put(key,"1",{expirationTtl:259200});
   return true;
 }
+// Keep existing KV tasks readable, but never rely on its eventually consistent
+// list index for new writes. Durable storage entries (including tombstones)
+// always override old KV entries.
+const TASK_PREFIX=PREFIX+"task:";
+export class PlannerStorage {
+  constructor(storage,legacy){this.storage=storage;this.legacy=legacy;}
+  async get(key,type){
+    const row=await this.storage.get(key);
+    if(row!==undefined){
+      if(row.deleted||(row.expiresAt&&row.expiresAt<=Date.now()))return null;
+      return type==="json"?JSON.parse(row.value):row.value;
+    }
+    if(this.legacy&&(key.startsWith(TASK_PREFIX)||key.startsWith(PREFIX+"daily:")))return this.legacy.get(key,type);
+    return null;
+  }
+  async put(key,value,options={}){
+    await this.storage.put(key,{value,metadata:options.metadata??null,expiresAt:options.expirationTtl?Date.now()+options.expirationTtl*1000:0,deleted:false});
+  }
+  async delete(key){
+    if(key.startsWith(TASK_PREFIX))await this.storage.put(key,{deleted:true});
+    else await this.storage.delete(key);
+  }
+  async list({prefix}){
+    const entries=new Map();
+    if(this.legacy&&prefix.startsWith(TASK_PREFIX)){
+      let cursor;
+      do{
+        const page=await this.legacy.list({prefix,limit:100,...(cursor?{cursor}:{})});
+        for(const entry of page.keys)entries.set(entry.name,entry);
+        cursor=page.list_complete?undefined:page.cursor;
+      }while(cursor);
+    }
+    for(const [name,row] of await this.storage.list({prefix})){
+      if(row.deleted||(row.expiresAt&&row.expiresAt<=Date.now()))entries.delete(name);
+      else entries.set(name,{name,metadata:row.metadata});
+    }
+    return {keys:[...entries.values()],list_complete:true};
+  }
+  async pruneExpired(){
+    for(const prefix of [PREFIX+"update:",PREFIX+"daily:"]){
+      const expired=[];
+      for(const [key,row] of await this.storage.list({prefix}))if(row.expiresAt&&row.expiresAt<=Date.now())expired.push(key);
+      // Durable storage supports at most 128 keys in one delete.
+      for(let i=0;i<expired.length;i+=100)await this.storage.delete(expired.slice(i,i+100));
+    }
+  }
+}
+
+async function runScheduled(event,env){
+  if(!env.NEWS_STATE||!env.TELEGRAM_BOT_TOKEN||!env.TELEGRAM_CHAT_ID){console.warn("Configure Telegram and planner storage");return;}
+  if(event.cron===DAILY_CRON){await sendDaily(env,Number.isFinite(event.scheduledTime)?event.scheduledTime:Date.now());return;}
+  if(event.cron===SETUP_CRON)await registerWebhook(env);
+}
+
+export class PlannerState {
+  constructor(ctx,env){
+    this.state=new PlannerStorage(ctx.storage,env.NEWS_STATE);
+    this.env={...env,NEWS_STATE:this.state};
+    // Serialize full Telegram operations, not just individual database writes.
+    this.pending=Promise.resolve();
+  }
+  fetch(request){
+    const operation=this.pending.then(async()=>{
+      if(new URL(request.url).pathname==="/cron"&&request.method==="POST"){
+        const event=await request.json();
+        await runScheduled(event,this.env);
+        if(event.cron===DAILY_CRON)await this.state.pruneExpired();
+        return new Response("OK");
+      }
+      return webhook(request,this.env);
+    });
+    this.pending=operation.catch(()=>{});
+    return operation;
+  }
+}
+function plannerStub(env){return env.PLANNER_STATE.get(env.PLANNER_STATE.idFromName("personal-planner-v1"));}
 export default {
-  async scheduled(event,env) {
-    if(!env.NEWS_STATE||!env.TELEGRAM_BOT_TOKEN||!env.TELEGRAM_CHAT_ID) { console.warn("Configure Telegram and KV"); return; }
-    if(event.cron===DAILY_CRON) { await sendDaily(env,Number.isFinite(event.scheduledTime)?event.scheduledTime:Date.now()); return; }
-    if(event.cron===SETUP_CRON) await registerWebhook(env);
+  async scheduled(event,env){
+    if(!env.PLANNER_STATE)throw new Error("Missing PLANNER_STATE binding");
+    const response=await plannerStub(env).fetch(new Request("https://planner.internal/cron",{method:"POST",body:JSON.stringify({cron:event.cron,scheduledTime:event.scheduledTime})}));
+    if(!response.ok)throw new Error("Planner scheduled request failed");
   },
-  fetch(request,env) { return webhook(request,env); }
+  fetch(request,env){
+    const cfg=webhookConfig(env);
+    if(!cfg||request.method!=="POST"||new URL(request.url).pathname!=="/telegram"||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==cfg.secret)return new Response("Not found",{status:404});
+    if(!env.PLANNER_STATE)return new Response("Planner storage unavailable",{status:503});
+    return plannerStub(env).fetch(request);
+  }
 };
